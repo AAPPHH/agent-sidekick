@@ -140,9 +140,10 @@ fn env(model: &str, register: bool, accepted: usize, action: &str) -> Env {
     let state = state_root().join(uuid::Uuid::new_v4().simple().to_string());
     std::fs::create_dir_all(&state).unwrap();
     let args_file = state.join("args.txt");
-    let action_file = dir.path().join("action.sh");
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    let action_file = dir.path().join("bin/action.sh");
     std::fs::write(&action_file, action).unwrap();
-    let claude = dir.path().join("claude");
+    let claude = dir.path().join("bin/claude");
     std::fs::write(
         &claude,
         format!(
