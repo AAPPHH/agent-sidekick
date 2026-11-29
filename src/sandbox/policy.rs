@@ -240,6 +240,55 @@ impl Policy {
         })
     }
 
+    fn unshadow(os: Os, reads: Vec<PathBuf>, writes: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+        const LIMIT: usize = 512;
+        let writes: Vec<PathBuf> = writes
+            .iter()
+            .map(|w| fold_lexical(w).unwrap_or_else(|| w.clone()))
+            .collect();
+        let inside = |outer: &Path, inner: &Path| covers(os, outer, inner);
+        let mut out = Vec::new();
+        for read in reads {
+            if !writes.iter().any(|w| w != &read && inside(&read, w)) {
+                out.push(read);
+                continue;
+            }
+            let mut dirs = vec![read.clone()];
+            let mut parts = Vec::new();
+            while let Some(dir) = dirs.pop() {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "refusing to open `{}` to the sandboxed job: it contains a writable directory and cannot be listed ({e}); list the subdirectories you need instead",
+                            read.display()
+                        ))
+                    }
+                };
+                for path in entries.flatten().map(|e| e.path()) {
+                    if writes.iter().any(|w| inside(w, &path)) || std::fs::metadata(&path).is_err()
+                    {
+                        continue;
+                    }
+                    if writes.iter().any(|w| inside(&path, w)) {
+                        dirs.push(path);
+                    } else {
+                        parts.push(path);
+                    }
+                }
+            }
+            if parts.len() > LIMIT {
+                return Err(format!(
+                    "refusing to open `{}` to the sandboxed job: it contains the writable working directory and has more than {LIMIT} entries (a read-only mount of it would hide the writable one); list the subdirectories you need instead",
+                    read.display()
+                ));
+            }
+            out.extend(parts);
+        }
+        Ok(out)
+    }
+
     pub fn compute(i: &PolicyInput) -> Result<Self, String> {
         let mut deny: Vec<PathBuf> = i.home.iter().cloned().collect();
         deny.extend(i.own_dirs.iter().cloned());
@@ -289,6 +338,9 @@ impl Policy {
                 .filter(|p| allow_write.iter().any(|w| covers(i.os, w, p)))
                 .cloned(),
         );
+        if i.os == Os::Linux {
+            allow_read = Self::unshadow(i.os, allow_read, &allow_write)?;
+        }
         Ok(Self {
             deny_read: dedup(deny),
             allow_read: dedup(allow_read),

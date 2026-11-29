@@ -270,3 +270,27 @@ fn the_srt_path_must_be_absolute() {
     let abs = if cfg!(windows) { "C:/x/srt" } else { "/x/srt" };
     assert!(make(abs).validate().is_ok());
 }
+
+#[test]
+fn an_allow_read_ancestor_of_the_writable_cwd_is_split_so_the_cwd_stays_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = dir.path().join("code");
+    for d in ["x/sub", "other", "deep/y"] {
+        std::fs::create_dir_all(code.join(d)).unwrap();
+    }
+    std::fs::write(code.join("tool.sh"), "x").unwrap();
+    let mut i = input();
+    i.home = Some(dir.path().to_path_buf());
+    i.cwd = code.join("x");
+    i.writable = true;
+    i.extra_allow_read = vec![code.clone()];
+    let pol = Policy::compute(&i).unwrap();
+    assert!(!pol.allow_read.contains(&code));
+    assert!(pol.allow_read.contains(&code.join("x")));
+    for kept in ["other", "tool.sh", "deep"] {
+        assert!(pol.allow_read.contains(&code.join(kept)), "{kept}");
+    }
+    assert!(pol.allow_write.contains(&code.join("x")));
+    i.writable = false;
+    assert!(Policy::compute(&i).unwrap().allow_read.contains(&code));
+}
