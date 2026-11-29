@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- OS sandbox for every worker job (claude, codex, opencode and command harnesses; `sidekick_run`, `sidekick_dispatch`, workflow steps and the ask channel), built on Anthropic's sandbox-runtime (`srt`, npm `@anthropic-ai/sandbox-runtime`, version `>= 0.0.83, < 0.1.0`): bubblewrap on Linux (needs `socat` and `ripgrep`), Seatbelt on macOS, the dedicated `srt-sandbox` user with WFP filters on Windows (one-time elevated `srt windows-install`). A job may write only in its working directory (the worktree for dispatch; only with write right) and in its own state directories, cannot read your home directory, the sidekick config and data directories or, on Linux, `/run` and socket directories in `/tmp`, and reaches only the hosts its backend needs through srt's proxy. Config: `[sandbox]` with `srt`, `domains`, `allow_read`, `deny_read`; per-backend `sandbox_domains`; `AGENT_SIDEKICK_SRT`. See [Sandbox](docs/REFERENCE.md#sandbox).
+- `agent-sidekick doctor` has an "OS sandbox" check (a missing sandbox is a warning), `sidekick_backends` returns a `sandbox` object `{available, detail}`, and the hidden `agent-sidekick sandbox-check` prints the detail and exits 1 when no sandbox is available (hidden `sandbox-launch` is the in-sandbox launcher).
+- A launch that loses the start race against another sandboxed start (bubblewrap mount failure on Linux, empty exit 16 on Windows) is retried, up to 6 starts; stale per-job sandbox directories under `<data>/work/sandbox` are swept when the server starts.
+
+### Changed
+
+- No sandbox, no write rights, never silent: `sidekick_run` withholds the write tools and starts its reply with a line naming the reason; `sidekick_dispatch` and workflow steps run in proposal mode and carry the reason in `warnings`; command backends are refused (they cannot withhold writes). There is no switch to run a worker with write rights without the sandbox.
+- Codex: under the outer sandbox the codex harness runs with `--sandbox danger-full-access` and without `-c windows.sandbox=...` (a second sandbox cannot nest); read-only is enforced by the outer policy. `windows_sandbox` therefore only matters when no outer sandbox is used, which now means read-only runs only.
+- Ask channel on Windows: a named pipe (`\\.\pipe\agent-sidekick-ask-<16 hex>`, owner full access, Everyone read/write, per-job token as before) replaces the loopback TCP port, which the sandbox blocks. Unix keeps the Unix socket.
+- Workers see a private temporary directory inside their job directory (`TMPDIR`, `TMP`, `TEMP` on Unix); on macOS `GIT_CONFIG_GLOBAL` points at an empty file because home is not readable.
+
+### Security
+
+- The statement "real isolation would need an OS sandbox or container, which is not built" no longer holds when srt is installed: filesystem writes and reads and network access of workers are confined by the OS. The git hook, config and ref checks and the guard of the sidekick's own files stay as a second layer and are the only layer when no sandbox is available (then workers have no write rights).
+- Limits: the worker can read its own backend credential (environment); srt is beta (Windows: alpha) and version-pinned; Windows needs the one-time admin install, otherwise proposal mode; on Windows only the user profile is hidden, paths outside it stay readable; repositories and files outside your home directory stay readable unless listed in `[sandbox] deny_read`; Linux runs srt with `allowAllUnixSockets` and hides `/run`, `/var/run` and the socket directories found in `/tmp` and `/var/tmp` instead (sockets created later elsewhere are not hidden); in a dispatch worktree the git admin directory is read-only, so a worker cannot `git add` or `git commit` (the server collects the patch); a `base_url` host without a dot (other than `localhost`) is rejected; launch costs about 4 s on Windows (measured in CI) and loopback TCP is blocked there; the real `claude`, `codex` and `opencode` CLIs were not run under the sandbox in CI (fake harnesses only), so a first real use may need `sandbox_domains` or `allow_read` additions; the guard tamper tests and the home-install test run on Unix only.
+
 ## [0.9.2] - 2026-10-28
 
 ### Changed
