@@ -1476,7 +1476,8 @@ impl Info {
         create_private_dir(&dir).map_err(|e| io("job dir", e))?;
         create_private_dir(&dir.join("tmp")).map_err(|e| io("job dir", e))?;
         let line = command_line(&exe, &[&spec_path.to_string_lossy()], os)?;
-        let home = crate::paths::home_dir().ok().map(|h| resolve_path(&h));
+        let raw_home = crate::paths::home_dir().ok();
+        let home = raw_home.as_deref().map(resolve_path);
         let mut launch = launch;
         if job
             .backend
@@ -1484,7 +1485,7 @@ impl Info {
         {
             crate::harness::codex::outer_sandbox(&mut launch);
         }
-        let state = state_dirs(&launch.env, home.as_deref());
+        let state = state_dirs(&launch.env, raw_home.as_deref());
         for d in &state {
             let _ = std::fs::create_dir_all(d);
         }
