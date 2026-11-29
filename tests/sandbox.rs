@@ -512,15 +512,22 @@ fn fetcher(dir: &Path) -> PathBuf {
         &js,
         r#"const net = require('net');
 const raw = (target) => new Promise((resolve) => {
-  const url = new URL(target);
-  const proxy = (process.env.HTTP_PROXY || process.env.http_proxy || '').replace('http://', '');
-  const [host, port] = proxy.split(':');
-  const sock = net.connect({ host, port: Number(port) }, () => {
-    sock.write('GET ' + target + ' HTTP/1.1\r\nHost: ' + url.host + '\r\nConnection: close\r\n\r\n');
-  });
-  sock.setTimeout(5000, () => { console.log('RAW ' + target + ' timeout'); sock.destroy(); resolve(); });
-  sock.on('data', (d) => { console.log('RAW ' + target + ' reply ' + String(d).split('\r\n')[0]); sock.destroy(); resolve(); });
-  sock.on('error', (e) => { console.log('RAW ' + target + ' error ' + e.message); resolve(); });
+  try {
+    const url = new URL(target);
+    const p = new URL(process.env.HTTP_PROXY || process.env.http_proxy);
+    const auth = p.username
+      ? 'Proxy-Authorization: Basic ' + Buffer.from(decodeURIComponent(p.username) + ':' + decodeURIComponent(p.password)).toString('base64') + '\r\n'
+      : '';
+    const sock = net.connect({ host: p.hostname, port: Number(p.port) }, () => {
+      sock.write('GET ' + target + ' HTTP/1.1\r\nHost: ' + url.host + '\r\n' + auth + 'Connection: close\r\n\r\n');
+    });
+    sock.setTimeout(5000, () => { console.log('RAW ' + target + ' timeout'); sock.destroy(); resolve(); });
+    sock.on('data', (d) => { console.log('RAW ' + target + ' reply ' + String(d).split('\r\n')[0]); sock.destroy(); resolve(); });
+    sock.on('error', (e) => { console.log('RAW ' + target + ' error ' + e.message); resolve(); });
+  } catch (e) {
+    console.log('RAW ' + target + ' setup ' + e.message);
+    resolve();
+  }
 });
 (async () => {
   try { console.log('RAW tmp ' + require('fs').readdirSync('/tmp').filter((n) => /sock|claude|srt/.test(n)).join(' ')); } catch (e) { console.log('RAW tmp ' + e.message); }
