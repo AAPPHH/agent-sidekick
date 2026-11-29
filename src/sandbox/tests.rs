@@ -1,5 +1,6 @@
 use super::*;
 use crate::backends::ResolveDefaults;
+use serde_json::{json, Value};
 
 fn p(s: &str) -> PathBuf {
     PathBuf::from(s)
@@ -538,4 +539,135 @@ fn guard_removes_job_files() {
         paths: vec![job.clone(), settings.clone()],
     });
     assert!(!job.exists() && !settings.exists());
+}
+
+fn fake_info() -> Info {
+    Info {
+        srt: Srt {
+            program: p("/x/srt"),
+            prefix: vec!["/x/cli.js".into()],
+        },
+        version: "0.0.83".into(),
+        loopback: false,
+    }
+}
+
+fn sample_launch(program: &Path, args: &[&str]) -> Launch {
+    Launch {
+        program: program.to_path_buf(),
+        args: args.iter().map(OsString::from).collect(),
+        env: os_env(&[("PATH", "/usr/bin"), ("CODEX_HOME", "/tmp/sk-codex-home")]),
+        stdin: Some("the prompt".into()),
+        secrets: crate::redact::Secrets::new(["secret-token-value-12345"]),
+        header: vec![
+            "backend: g (codex)".into(),
+            "sandbox: workspace-write".into(),
+        ],
+    }
+}
+
+#[test]
+fn codex_flags_switch_to_the_outer_sandbox() {
+    let mut l = sample_launch(
+        Path::new("/bin/codex"),
+        &[
+            "exec",
+            "--sandbox",
+            "read-only",
+            "--cd",
+            "/w",
+            "-c",
+            "windows.sandbox=mxc",
+            "-c",
+            "mcp_servers.x=1",
+            "-",
+        ],
+    );
+    crate::harness::codex::outer_sandbox(&mut l);
+    let args: Vec<_> = l
+        .args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "exec",
+            "--sandbox",
+            "danger-full-access",
+            "--cd",
+            "/w",
+            "-c",
+            "mcp_servers.x=1",
+            "-"
+        ]
+    );
+    assert!(l.header[1].starts_with("sandbox: danger-full-access"));
+}
+
+#[test]
+fn wrap_builds_the_srt_launch_and_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("wt");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let job = JobSpec {
+        cwd: &cwd,
+        writable: false,
+        backend: None,
+        ask: None,
+        root: dir.path(),
+    };
+    let launch = sample_launch(Path::new("/bin/echo"), &["hi"]);
+    let (wrapped, guard) = fake_info()
+        .wrap(launch, &job, &SandboxConfig::default())
+        .unwrap();
+    assert_eq!(wrapped.program, p("/x/srt"));
+    assert!(wrapped.stdin.is_none());
+    assert_eq!(wrapped.args[0], "/x/cli.js");
+    assert_eq!(wrapped.args[1], "-s");
+    assert_eq!(wrapped.args[3], "-c");
+    let line = wrapped.args[4].to_string_lossy().into_owned();
+    assert!(
+        line.contains(" sandbox-launch '") && line.ends_with("spec.json'"),
+        "{line}"
+    );
+    assert!(wrapped
+        .header
+        .last()
+        .unwrap()
+        .starts_with("sandbox: srt 0.0.83 ("));
+    assert!(wrapped.header.last().unwrap().ends_with("cwd read-only"));
+    assert_eq!(wrapped.secrets.values(), ["secret-token-value-12345"]);
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(&wrapped.args[2]).unwrap()).unwrap();
+    let write = settings["filesystem"]["allowWrite"].as_array().unwrap();
+    assert!(!write.contains(&json!(cwd.to_string_lossy())));
+    assert!(write.contains(&json!("/tmp/sk-codex-home")));
+    let spec_path = line
+        .rsplit_once(" '")
+        .map(|(_, s)| s.trim_end_matches('\'').to_owned())
+        .unwrap();
+    let spec: Value = serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
+    assert_eq!(spec["stdin"], json!("the prompt"));
+    assert_eq!(spec["args"], json!(["hi"]));
+    assert!(Path::new(&spec_path).parent().unwrap().join("tmp").is_dir());
+    let settings_file = PathBuf::from(&wrapped.args[2]);
+    drop(guard);
+    assert!(!Path::new(&spec_path).exists() && !settings_file.exists());
+    let (writable, _g) = fake_info()
+        .wrap(
+            sample_launch(Path::new("/bin/echo"), &[]),
+            &JobSpec {
+                writable: true,
+                ..job
+            },
+            &SandboxConfig::default(),
+        )
+        .unwrap();
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(&writable.args[2]).unwrap()).unwrap();
+    assert!(settings["filesystem"]["allowWrite"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(cwd.to_string_lossy())));
 }
