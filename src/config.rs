@@ -35,6 +35,7 @@ pub struct Config {
     pub data_repo: String,
     /// Contributor name = prefix under `experiences/` in the data repository. Unset: nothing is pushed.
     pub data_name: Option<String>,
+    pub sandbox: crate::sandbox::SandboxConfig,
 }
 
 pub const DEFAULT_DATA_REPO: &str = "AAPPHH/sidekick-data";
@@ -51,6 +52,7 @@ impl Default for Config {
             backends: None,
             data_repo: DEFAULT_DATA_REPO.into(),
             data_name: None,
+            sandbox: crate::sandbox::SandboxConfig::default(),
         }
     }
 }
@@ -69,6 +71,10 @@ impl Config {
     pub fn parse(text: &str, path: &Path) -> Result<Self> {
         let mut cfg: Self =
             toml::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
+        cfg.sandbox
+            .validate()
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .with_context(|| format!("parsing {}", path.display()))?;
         cfg.clamp();
         Ok(cfg)
     }

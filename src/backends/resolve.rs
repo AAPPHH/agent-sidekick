@@ -175,6 +175,7 @@ fn implicit_backend(cfg: &Config, defaults: &ResolveDefaults) -> Result<Backend,
         models: None,
         env: BTreeMap::new(),
         pass_env: Vec::new(),
+        sandbox_domains: Vec::new(),
         implicit: true,
         kind: BackendKind::ClaudeOauth {
             config_dir,
@@ -351,6 +352,12 @@ fn resolve_one(
     }
 
     let pass_env = raw.pass_env.clone().unwrap_or_default();
+    let sandbox_domains = raw.sandbox_domains.clone().unwrap_or_default();
+    for d in &sandbox_domains {
+        if let Err(e) = crate::sandbox::check_domain(d) {
+            errs.push(format!("sandbox_domains: {e}"));
+        }
+    }
     let denied = match kind {
         BackendType::Command => SECRET_PASS_ENV_COMMAND,
         BackendType::OpenCode => SECRET_PASS_ENV_OPENCODE,
@@ -644,6 +651,7 @@ fn resolve_one(
         models,
         env,
         pass_env,
+        sandbox_domains,
         implicit: false,
         kind: kind_val,
         foreign_secret_env: Vec::new(),

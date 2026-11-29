@@ -15,6 +15,7 @@ use crate::data::{block_lesson, DataDir, ModelRow, ProtectedKind, ProtectedRow, 
 use crate::harness::claude::{model_matches, parse_report};
 use crate::harness::HarnessKind;
 use crate::runner::{self, Launch, Pause, RunRequest};
+use crate::sandbox::{self, Sandbox};
 use crate::trust::{Dimension, Event, ModelKey, Outcome, Scope, Sperre, Standing};
 
 pub const GLOBAL_LIMITS: Limits = Limits {
@@ -500,6 +501,7 @@ pub struct Dispatcher {
     pub machine_id: String,
     pub user_id: String,
     pub launcher: Launcher,
+    pub sandbox: Sandbox,
 }
 
 pub fn real_launcher(claude_path: Option<PathBuf>, pass_env: Vec<String>) -> Launcher {
@@ -1112,8 +1114,14 @@ impl Dispatcher {
         });
         let events = self.data.events(Some(&self.local_root))?;
         let standing = Standing::compute(&key, sperre, &events, now_ms());
-        let write_right =
-            req.dimension.is_write() && standing.write_right(req.dimension, &req.scope);
+        let sandbox_status = self.sandbox.status_async().await;
+        let gate = sandbox::dispatch_gate(
+            &sandbox_status,
+            backend.harness_kind(),
+            req.dimension.is_write() && standing.write_right(req.dimension, &req.scope),
+        )
+        .map_err(|e| anyhow!(e))?;
+        let write_right = gate.write_right;
         let protected = self.data.protected()?;
         let limited = with_registry_limits(backend, &row);
         let prepared = if write_right {
@@ -1183,8 +1191,25 @@ impl Dispatcher {
                 }
                 Ok(l)
             });
+        let launched = launched.and_then(|l| match sandbox_status.info() {
+            Some(info) => info
+                .wrap(
+                    l,
+                    &sandbox::JobSpec {
+                        cwd: &wt.path,
+                        writable: write_right,
+                        backend: Some(backend),
+                        ask: extras.ask.as_ref(),
+                        root: &self.work_dir,
+                    },
+                    self.sandbox.config(),
+                )
+                .map(|(l, g)| (l, Some(g)))
+                .map_err(|e| anyhow!(e)),
+            None => Ok((l, None)),
+        });
         let outcome = match launched {
-            Ok(launch) => runner::run_launch_with(
+            Ok((launch, _job)) => runner::run_launch_with(
                 launch,
                 run_req,
                 &self.logs_dir,
@@ -1218,7 +1243,7 @@ impl Dispatcher {
             applied: false,
             diff_discarded: false,
             violations: Vec::new(),
-            warnings: Vec::new(),
+            warnings: gate.warning.into_iter().collect(),
             block_reason: None,
             reason: None,
             proposal_mode: proposal,
