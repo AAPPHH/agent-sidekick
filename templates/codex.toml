@@ -14,5 +14,5 @@
 [backends.codex]
 harness = "codex"
 auth = {{AUTH}}
-description = "OpenAI Codex agent (GPT models; Codex's default model unless one is given). Strong for code changes, debugging and reviews; edits files and runs commands in cwd inside Codex's sandbox (its shell commands have no network). Uses your ChatGPT plan's Codex quota (auth chatgpt) or your OpenAI API key (auth api-key)."
+description = "OpenAI Codex agent (GPT models; Codex's default model unless one is given). Strong for code changes, debugging and reviews; edits files and runs commands in cwd; agent-sidekick's OS sandbox confines it to the job directory and to Codex's own API hosts. Uses your ChatGPT plan's Codex quota (auth chatgpt) or your OpenAI API key (auth api-key)."
 max_concurrent = 1
