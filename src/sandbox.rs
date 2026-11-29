@@ -24,7 +24,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 const REASON_MAX: usize = 300;
 const SCAN_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
+#[cfg(unix)]
 const SCAN_LIMIT: usize = 4096;
+#[cfg(unix)]
 const SCAN_INNER_LIMIT: usize = 256;
 const WIN_REJECTED: &str = "\"%^&!<>|";
 const STATE_VARS: [&str; 7] = [
@@ -927,8 +929,8 @@ pub fn merge_env(
 #[derive(Debug, Serialize, Deserialize)]
 struct Spec {
     program: PathBuf,
-    args: Vec<OsString>,
-    env: Vec<(OsString, OsString)>,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
     cwd: PathBuf,
     stdin: Option<String>,
     proxy_hosts: Vec<String>,
@@ -946,7 +948,10 @@ pub fn run_launcher(spec_path: &Path) -> anyhow::Result<ExitCode> {
     }
     let env = merge_env(
         std::env::vars_os().collect(),
-        spec.env,
+        spec.env
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
         &spec.dir,
         os,
         &spec.proxy_hosts,
@@ -1189,8 +1194,21 @@ impl Info {
         });
         let spec = Spec {
             program: launch.program.clone(),
-            args: launch.args.clone(),
-            env: launch.env.clone(),
+            args: launch
+                .args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+            env: launch
+                .env
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
             cwd: job.cwd.to_path_buf(),
             stdin: launch.stdin.clone(),
             proxy_hosts: job.backend.map(proxy_hosts).unwrap_or_default(),

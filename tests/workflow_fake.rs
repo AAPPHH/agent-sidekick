@@ -300,6 +300,9 @@ fn step_line<'a>(text: &'a str, id: &str) -> &'a str {
 
 #[test]
 fn search_then_proposal_then_tests_merge_into_one_branch_and_return_it() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (res, text) = run(
         &mut fx,
@@ -359,6 +362,9 @@ fn search_then_proposal_then_tests_merge_into_one_branch_and_return_it() {
 
 #[test]
 fn a_blocked_step_skips_its_dependents_and_independent_steps_continue() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (res, text) = run(
         &mut fx,
@@ -477,6 +483,9 @@ fn a_workflow_with_an_unrunnable_step_is_rejected_up_front_with_all_reasons() {
 
 #[test]
 fn gold_only_writing_steps_are_never_applied_to_the_target_tree() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let gold = |id: &str, prompt: &str, dim: &str, deps: &[&str]| {
         let mut s = step(id, prompt, dim, deps);
@@ -509,6 +518,9 @@ fn gold_only_writing_steps_are_never_applied_to_the_target_tree() {
 
 #[test]
 fn a_non_gold_writing_step_makes_the_whole_workflow_return_the_branch() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let mut gold = step("code", "GOLD-CODE", "write-code", &[]);
     gold["backend"] = json!("gold");
@@ -529,6 +541,9 @@ fn a_non_gold_writing_step_makes_the_whole_workflow_return_the_branch() {
 
 #[test]
 fn a_question_from_a_step_surfaces_and_the_answer_resumes_the_workflow() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (res, text) = run(
         &mut fx,
@@ -562,6 +577,9 @@ fn a_question_from_a_step_surfaces_and_the_answer_resumes_the_workflow() {
 
 #[test]
 fn independent_writing_steps_run_side_by_side_and_both_land_on_the_branch() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (res, text) = run(
         &mut fx,
@@ -585,6 +603,9 @@ fn gold(id: &str, prompt: &str, dim: &str, deps: &[&str]) -> Value {
 
 #[test]
 fn gold_warnings_are_listed_per_step() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (res, text) = run(&mut fx, vec![gold("code", "GOLD-BAD", "write-code", &[])]);
     assert!(res["isError"] != json!(true), "{text}");
@@ -603,6 +624,9 @@ fn gold_warnings_are_listed_per_step() {
 
 #[test]
 fn a_non_gold_search_step_in_the_workflow_still_returns_the_branch() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (_res, text) = run(
         &mut fx,
@@ -621,6 +645,9 @@ fn a_non_gold_search_step_in_the_workflow_still_returns_the_branch() {
 
 #[test]
 fn dependency_output_is_fenced_as_data_without_separators_or_patch_markers() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (_res, text) = run(
         &mut fx,
@@ -666,6 +693,9 @@ fn dependency_output_is_fenced_as_data_without_separators_or_patch_markers() {
 
 #[test]
 fn a_commit_the_worker_made_itself_is_not_lost_when_the_step_is_merged() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (res, text) = run(
         &mut fx,
@@ -681,6 +711,9 @@ fn a_commit_the_worker_made_itself_is_not_lost_when_the_step_is_merged() {
 
 #[test]
 fn a_step_branch_is_one_commit_on_its_base_even_when_the_worker_committed() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (_res, text) = run(
         &mut fx,
@@ -701,6 +734,9 @@ fn a_step_branch_is_one_commit_on_its_base_even_when_the_worker_committed() {
 
 #[test]
 fn a_kept_branch_or_a_running_workflow_id_is_rejected_up_front() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let call = |fx: &mut Fx, steps: Vec<Value>| {
         let res = fx.server.call_tool_within(
@@ -752,6 +788,9 @@ fn a_kept_branch_or_a_running_workflow_id_is_rejected_up_front() {
 
 #[test]
 fn a_worker_that_moves_its_branch_or_switches_head_cannot_smuggle_an_unchecked_commit() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut fx = fixture();
     let (res, text) = run(
         &mut fx,

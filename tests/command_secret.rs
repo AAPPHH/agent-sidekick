@@ -134,6 +134,9 @@ fn log_path_of(text: &str) -> PathBuf {
 
 #[test]
 fn command_secret_is_passed_and_never_shown() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let scripts = dir.path().join("scripts");
     let work = dir.path().join("work");

@@ -11,6 +11,8 @@
 #[path = "support/fake_api.rs"]
 mod fake_api;
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -294,6 +296,9 @@ fn argv(f: &Fixture) -> Vec<String> {
 
 #[test]
 fn chatgpt_run_is_isolated_normalized_and_leaks_nothing() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     f.login();
     let mut server = f.start(
@@ -471,6 +476,9 @@ fn api_key_run_with_a_responses_provider() {
 
 #[test]
 fn not_logged_in_fails_before_start_and_falls_back() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     let config = format!(
         "{}\n{}",
@@ -492,6 +500,9 @@ fn not_logged_in_fails_before_start_and_falls_back() {
 
 #[test]
 fn turn_failed_is_reported_and_falls_back() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     f.login();
     let config = format!(
@@ -557,6 +568,9 @@ fn long_runs_are_normalized_from_the_log() {
 
 #[test]
 fn claude_falls_back_to_codex_and_the_oauth_token_stays_behind() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     f.login();
     #[cfg(unix)]
