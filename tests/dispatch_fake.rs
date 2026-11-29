@@ -46,6 +46,7 @@ fn backend(model: &str) -> Backend {
         models: None,
         env: BTreeMap::new(),
         pass_env: Vec::new(),
+        sandbox_domains: Vec::new(),
         implicit: false,
         kind: BackendKind::ClaudeOauth {
             config_dir: PathBuf::from("/cfg"),

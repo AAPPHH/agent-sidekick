@@ -27,6 +27,7 @@ fn backend(kind: BackendKind) -> Backend {
         models: None,
         env: BTreeMap::new(),
         pass_env: Vec::new(),
+        sandbox_domains: Vec::new(),
         implicit: false,
         kind,
         foreign_secret_env: Vec::new(),

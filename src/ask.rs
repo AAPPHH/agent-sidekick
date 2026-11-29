@@ -83,6 +83,18 @@ impl AskWire {
         .to_vec()
     }
 
+    pub fn job_dir(&self) -> Option<PathBuf> {
+        if cfg!(unix) {
+            Path::new(&self.endpoint).parent().map(Path::to_path_buf)
+        } else {
+            self.endpoint.split_once('|').map(|e| PathBuf::from(e.1))
+        }
+    }
+
+    pub fn unix_socket(&self) -> Option<PathBuf> {
+        cfg!(unix).then(|| PathBuf::from(&self.endpoint))
+    }
+
     fn tool_timeout_ms(&self) -> u64 {
         (ask_timeout() + TOOL_TIMEOUT_MARGIN).as_millis() as u64
     }

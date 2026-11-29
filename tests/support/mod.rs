@@ -217,3 +217,27 @@ pub fn text_of(result: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+pub fn sandbox_ready() -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        Command::new(env!("CARGO_BIN_EXE_agent-sidekick"))
+            .arg("sandbox-check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+pub fn require_sandbox() -> bool {
+    if sandbox_ready() {
+        return true;
+    }
+    assert!(
+        std::env::var("AGENT_SIDEKICK_REQUIRE_SANDBOX").as_deref() != Ok("1"),
+        "AGENT_SIDEKICK_REQUIRE_SANDBOX=1 but no OS sandbox is available"
+    );
+    false
+}

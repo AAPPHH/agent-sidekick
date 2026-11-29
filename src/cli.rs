@@ -39,6 +39,17 @@ pub enum Command {
     Data(commands::data::DataArgs),
     #[command(hide = true)]
     AskBridge(AskBridgeArgs),
+    #[command(hide = true)]
+    SandboxLaunch(SandboxLaunchArgs),
+    #[command(hide = true)]
+    SandboxCheck,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SandboxLaunchArgs {
+    #[arg(long, conflicts_with = "spec")]
+    pub probe: bool,
+    pub spec: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -80,9 +91,16 @@ pub fn main() -> ExitCode {
             let _guard = logging::init(logging::Mode::Cli);
             commands::data::run(args)
         }
-        Command::AskBridge(args) => {
+        Command::AskBridge(args) => run_async(crate::ask::run_bridge(&args.job, &args.socket)),
+        Command::SandboxLaunch(args) => match args.spec {
+            Some(spec) => crate::sandbox::run_launcher(&spec),
+            None => crate::sandbox::print_probe_marker(),
+        },
+        Command::SandboxCheck => {
             let _guard = logging::init(logging::Mode::Cli);
-            run_async(crate::ask::run_bridge(&args.job, &args.socket))
+            crate::sandbox::check_command(
+                &crate::config::Config::load().unwrap_or_default().sandbox,
+            )
         }
         Command::Update => {
             let _guard = logging::init(logging::Mode::Cli);
