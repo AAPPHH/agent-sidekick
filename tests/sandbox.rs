@@ -71,10 +71,27 @@ struct Fx {
 
 impl Fx {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::with_data_name("data")
+    }
+
+    fn in_workspace() -> Self {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("sk-ws-")
+            .tempdir_in(base)
+            .unwrap();
+        Self::in_dir(dir, "data")
+    }
+
+    fn with_data_name(data: &str) -> Self {
+        Self::in_dir(tempfile::tempdir().unwrap(), data)
+    }
+
+    fn in_dir(dir: tempfile::TempDir, data: &str) -> Self {
         let fx = Self {
             cfg: dir.path().join("cfg"),
-            data: dir.path().join("data"),
+            data: dir.path().join(data),
             work: dir.path().join("work"),
             scripts: dir.path().join("scripts"),
             sibling: dir.path().join("sibling"),
@@ -320,7 +337,14 @@ fn dispatch_fixture(
     worker: &dyn Fn(&Path) -> PathBuf,
     extra: &[(&str, &str)],
 ) -> (Fx, Server, PathBuf) {
-    let fx = Fx::new();
+    dispatch_fixture_in(Fx::new(), worker, extra)
+}
+
+fn dispatch_fixture_in(
+    fx: Fx,
+    worker: &dyn Fn(&Path) -> PathBuf,
+    extra: &[(&str, &str)],
+) -> (Fx, Server, PathBuf) {
     let checkout = fx.data.join("checkout");
     std::fs::create_dir_all(&checkout).unwrap();
     git(&checkout, &["init", "-q", "-b", "main"]);
@@ -369,7 +393,29 @@ fn a_job_without_write_right_cannot_modify_its_job_directory() {
     if !support::require_sandbox() {
         return;
     }
-    let (fx, mut server, repo) = dispatch_fixture(
+    readonly_case(Fx::new());
+}
+
+#[test]
+fn a_job_outside_the_user_profile_gets_the_same_guarantees() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let fx = Fx::in_workspace();
+    let prog = escape_script(&fx.scripts, "inside.txt");
+    let config = stdin_backend("esc", &prog, true, &fx.escape_env());
+    let mut server = fx.start(&config, &[]);
+    let (_, text) = fx.run(&mut server, json!({"prompt": "go"}));
+    assert!(text.contains("PROBE-DONE"), "{text}");
+    assert!(fx.work.join("inside.txt").is_file(), "{text}");
+    fx.assert_nothing_escaped(&text);
+    assert!(!text.contains(SECRET), "{text}");
+    readonly_case(Fx::in_workspace());
+}
+
+fn readonly_case(fx: Fx) {
+    let (fx, mut server, repo) = dispatch_fixture_in(
+        fx,
         &|dir| {
             script(
                 dir,
@@ -569,7 +615,19 @@ fn only_the_allow_listed_backend_host_is_reachable() {
     if !support::require_sandbox() {
         return;
     }
-    let fx = Fx::new();
+    network_case(Fx::new());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_proxy_bridge_also_works_when_the_data_dir_path_is_too_long_for_a_socket() {
+    if !support::require_sandbox() {
+        return;
+    }
+    network_case(Fx::with_data_name(&"d".repeat(90)));
+}
+
+fn network_case(fx: Fx) {
     let allowed = fake_api::FakeApi::start();
     let blocked = fake_api::FakeApi::start();
     let js = fetcher(&fx.scripts);
@@ -706,4 +764,86 @@ fn a_harness_installed_under_home_runs_and_other_home_secrets_stay_hidden() {
         "{text}"
     );
     assert!(!text.contains(SECRET), "a secret under home leaked: {text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_sockets_outside_the_job_are_not_connectable_even_when_created_later() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    if !support::require_sandbox() {
+        return;
+    }
+    let fx = Fx::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let serve = |path: PathBuf, hits: Arc<AtomicUsize>| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for _ in listener.incoming() {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    };
+    let deep = fx.dir.path().join("other/a/b/s.sock");
+    let late = fx.dir.path().join("other/late/x/s.sock");
+    let own = fx.work.join("own.sock");
+    serve(deep.clone(), hits.clone());
+    let own_hits = Arc::new(AtomicUsize::new(0));
+    serve(own.clone(), own_hits.clone());
+    let js = fx.scripts.join("connect.js");
+    std::fs::write(
+        &js,
+        r#"const net = require('net');
+const attempt = (p) => new Promise((resolve) => {
+  const s = net.connect(p);
+  s.on('connect', () => { console.log('CONNECTED ' + p); s.destroy(); resolve(); });
+  s.on('error', (e) => { console.log('FAILED ' + p + ' ' + e.code); resolve(); });
+});
+(async () => {
+  for (const p of process.argv.slice(2, 4)) await attempt(p);
+  await new Promise((r) => setTimeout(r, 3000));
+  await attempt(process.argv[4]);
+  console.log('PROBE-DONE');
+})();
+"#,
+    )
+    .unwrap();
+    let node = node();
+    let prog = script(
+        &fx.scripts,
+        "sockets",
+        &format!(
+            "exec '{node}' --preserve-symlinks-main '{}' '{}' '{}' '{}'",
+            js.display(),
+            deep.display(),
+            own.display(),
+            late.display()
+        ),
+        "echo unix only",
+    );
+    let mut server = fx.start(&stdin_backend("s", &prog, true, ""), &[]);
+    let late_hits = hits.clone();
+    let late_path = late.clone();
+    let creator = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1000));
+        serve(late_path, late_hits);
+    });
+    let (_, text) = fx.run(&mut server, json!({"prompt": "go"}));
+    creator.join().unwrap();
+    assert!(text.contains("PROBE-DONE"), "{text}");
+    assert!(
+        text.contains(&format!("CONNECTED {}", own.display())),
+        "the control socket in the job directory must stay reachable: {text}"
+    );
+    assert!(
+        !text.contains(&format!("CONNECTED {}", deep.display())),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&format!("CONNECTED {}", late.display())),
+        "{text}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "{text}");
 }
