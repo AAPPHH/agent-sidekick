@@ -132,7 +132,6 @@ pub struct Launch {
     /// Extra lines for the log header (without the leading `# `), e.g. backend name,
     /// prompt delivery, warnings. Redacted with `secrets` as well.
     pub header: Vec<String>,
-    /// Working directory of the spawned process; `None`: the request's `cwd`.
     pub cwd: Option<PathBuf>,
 }
 
