@@ -258,3 +258,15 @@ fn an_inherited_xdg_config_home_neither_breaks_the_wrap_nor_opens_anything() {
         );
     }
 }
+
+#[test]
+fn the_srt_path_must_be_absolute() {
+    let make = |text: &str| SandboxConfig {
+        srt: Some(PathBuf::from(text)),
+        ..SandboxConfig::default()
+    };
+    assert!(make("~/bin/srt").validate().is_err());
+    assert!(make("srt").validate().is_err());
+    let abs = if cfg!(windows) { "C:/x/srt" } else { "/x/srt" };
+    assert!(make(abs).validate().is_ok());
+}
