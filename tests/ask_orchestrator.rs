@@ -14,7 +14,7 @@ use support::{text_of, Server};
 const WORKER: &str = r#"#!/bin/sh
 case "$1" in
 *ASKME*)
-  out=$(mktemp -d)
+  out=$(mktemp -d "${TMPDIR:-/tmp}/ask.XXXXXXXX")
   {
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"f","version":"1"}}}'
     printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
