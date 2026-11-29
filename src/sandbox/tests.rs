@@ -219,7 +219,10 @@ fn settings_json_shape_per_os() {
     assert_eq!(linux["network"]["allowAllUnixSockets"], json!(true));
     assert!(linux["network"].get("allowUnixSockets").is_none());
     assert!(linux["network"].get("allowLocalBinding").is_none());
-    assert_eq!(linux["filesystem"]["denyWrite"], json!([]));
+    assert_eq!(
+        linux["filesystem"]["denyWrite"],
+        json!(["/tmp/claude", "/private/tmp/claude"])
+    );
     assert!(linux["filesystem"]["allowRead"].is_array());
     i.os = Os::Mac;
     let mac = Policy::compute(&i).unwrap().settings_json();
@@ -617,10 +620,26 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("wt");
     std::fs::create_dir_all(&cwd).unwrap();
+    let state = dir.path().join("state");
+    let text = format!(
+        "[backends.b]\ndescription = \"d\"\ndefault = true\ntype = \"claude-oauth\"\nconfig_dir = '{}'\n",
+        state.display()
+    );
+    let cfg: crate::config::Config = toml::from_str(&text).unwrap();
+    let defaults = ResolveDefaults {
+        home: Some(p("/h/home")),
+        legacy_agent_config_dir: Some(p("/h/legacy")),
+        config_dir: Some(p("/h/cfg")),
+    };
+    let claude = crate::backends::resolve_with(&cfg, &defaults)
+        .unwrap()
+        .get("b")
+        .unwrap()
+        .clone();
     let job = JobSpec {
         cwd: &cwd,
         writable: false,
-        backend: None,
+        backend: Some(&claude),
         ask: None,
         root: dir.path(),
         worktree: false,
@@ -652,7 +671,10 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
         serde_json::from_slice(&std::fs::read(&wrapped.args[2]).unwrap()).unwrap();
     let write = settings["filesystem"]["allowWrite"].as_array().unwrap();
     assert!(!write.contains(&json!(resolve_path(&cwd))));
-    assert!(!write.is_empty());
+    assert!(write.contains(&json!(resolve_path(&state))));
+    let deny_write = settings["filesystem"]["denyWrite"].as_array().unwrap();
+    assert!(deny_write.contains(&json!(resolve_path(&state.join("settings.json")))));
+    assert!(deny_write.contains(&json!(resolve_path(&state.join("hooks")))));
     let spec_path = spec_of(&line);
     let spec: Value = serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
     assert_eq!(spec["stdin"], json!("the prompt"));

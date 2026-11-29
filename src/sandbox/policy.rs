@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
+pub(crate) const SRT_SHARED_TMP: [&str; 2] = ["/tmp/claude", "/private/tmp/claude"];
 pub(crate) const TMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
 
 pub(crate) const LINUX_SERVICE_DIRS: [&str; 4] = [
@@ -338,6 +339,9 @@ impl Policy {
                 .filter(|p| allow_write.iter().any(|w| covers(i.os, w, p)))
                 .cloned(),
         );
+        if i.os != Os::Windows {
+            deny_write.extend(SRT_SHARED_TMP.map(PathBuf::from));
+        }
         if i.os == Os::Linux {
             allow_read = Self::unshadow(i.os, allow_read, &allow_write)?;
         }
@@ -433,7 +437,7 @@ pub fn exec_locations(backend: Option<&Backend>) -> Vec<PathBuf> {
     let at = |base: &Path, names: &[&str]| -> Vec<PathBuf> {
         names.iter().map(|n| base.join(n)).collect()
     };
-    let all = match &b.kind {
+    match &b.kind {
         BackendKind::ClaudeOauth { config_dir, .. }
         | BackendKind::ClaudeEndpoint { config_dir, .. } => at(
             config_dir,
@@ -458,6 +462,8 @@ pub fn exec_locations(backend: Option<&Backend>) -> Vec<PathBuf> {
                 &[
                     "opencode.json",
                     "opencode.jsonc",
+                    "config.json",
+                    "config",
                     "plugin",
                     "plugins",
                     "command",
@@ -474,8 +480,24 @@ pub fn exec_locations(backend: Option<&Backend>) -> Vec<PathBuf> {
             v
         }
         BackendKind::Command { .. } => Vec::new(),
-    };
-    all.into_iter().filter(|p| p.exists()).collect()
+    }
+}
+
+pub fn ensure_exec_locations(locations: &[PathBuf]) -> std::io::Result<()> {
+    for p in locations.iter().filter(|p| !p.exists()) {
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let name = p.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        if name.ends_with(".json") || name.ends_with(".jsonc") {
+            std::fs::write(p, "{}")?;
+        } else if name == "config" || name.ends_with(".toml") {
+            std::fs::write(p, "")?;
+        } else {
+            std::fs::create_dir_all(p)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn git_paths(cwd: &Path) -> Vec<PathBuf> {

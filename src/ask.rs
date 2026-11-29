@@ -18,7 +18,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +41,8 @@ pub const MAX_PAUSED: Duration = Duration::from_secs(60 * 60);
 pub const ENV_ASK_JOB: &str = "AGENT_SIDEKICK_ASK_JOB";
 pub const ENV_ASK_SOCKET: &str = "AGENT_SIDEKICK_ASK_SOCKET";
 pub const ENV_ASK_EXE: &str = "AGENT_SIDEKICK_ASK_EXE";
+const MAX_LINE: u64 = 64 * 1024;
+const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 const TOOL_TIMEOUT_MARGIN: Duration = Duration::from_secs(5 * 60);
 const BRIDGE_PROGRESS: Duration = Duration::from_secs(20);
 
@@ -219,7 +221,12 @@ mod transport {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mut job_dir = dir.join(&id[..16]);
         if job_dir.join("s").as_os_str().len() > SOCKET_PATH_MAX {
-            job_dir = std::env::temp_dir().join(format!("sk-{}", &id[..16]));
+            let tmp = if cfg!(target_os = "linux") {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            job_dir = tmp.join(format!("sk-{}", &id[..16]));
         }
         let path = job_dir.join("s");
         if path.as_os_str().len() > SOCKET_PATH_MAX {
@@ -796,7 +803,12 @@ async fn handle(stream: transport::Stream, job: Arc<AskJob>, token: String) {
         return;
     }
     let mut line = String::new();
-    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+    let first = tokio::time::timeout(
+        PROOF_TIMEOUT,
+        (&mut reader).take(MAX_LINE).read_line(&mut line),
+    )
+    .await;
+    if !matches!(first, Ok(Ok(n)) if n > 0) || !line.ends_with('\n') {
         return;
     }
     let Ok(req) = serde_json::from_str::<Request>(&line) else {
@@ -806,9 +818,10 @@ async fn handle(stream: transport::Stream, job: Arc<AskJob>, token: String) {
         return;
     }
     let mut eof = String::new();
+    let mut watch = (&mut reader).take(MAX_LINE);
     let answer = tokio::select! {
         a = job.ask(req.question) => a,
-        _ = reader.read_line(&mut eof) => return,
+        _ = watch.read_line(&mut eof) => return,
     };
     let _ = write
         .write_all(format!("{}\n", json!({"answer": answer})).as_bytes())

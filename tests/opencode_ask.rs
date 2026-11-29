@@ -189,7 +189,8 @@ async fn real_opencode_blocks_in_ask_orchestrator_for_over_a_minute_and_continue
     let asked = Arc::new(Mutex::new(None::<(String, Instant)>));
     let seen = asked.clone();
     let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        writeln!(stream, "{}", json!({"nonce": "n"})).unwrap();
         let mut line = String::new();
         BufReader::new(stream.try_clone().unwrap())
             .read_line(&mut line)

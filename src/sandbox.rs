@@ -891,6 +891,7 @@ impl Info {
         }
         let state = state_dirs(job.backend);
         let exec_locations = exec_locations(job.backend);
+        let _ = ensure_exec_locations(&exec_locations);
         for d in &state {
             let _ = std::fs::create_dir_all(d);
         }
@@ -940,14 +941,6 @@ impl Info {
         let mut protect: Vec<PathBuf> = vec![exe.clone(), program.clone()];
         protect.extend(canonical.iter().cloned());
         protect.extend(node_modules_root(canonical.as_deref()));
-        if os == Os::Linux {
-            protect.extend(
-                ["/tmp/claude", "/private/tmp/claude"]
-                    .map(PathBuf::from)
-                    .into_iter()
-                    .filter(|p| p.exists()),
-            );
-        }
         let policy = Policy::compute(&PolicyInput {
             os,
             home: home.clone(),
