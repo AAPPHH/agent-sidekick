@@ -316,7 +316,10 @@ fn a_dispatched_job_in_its_worktree_returns_its_change_and_nothing_else() {
     g.fx.assert_nothing_escaped(&text);
 }
 
-fn dispatch_fixture(worker: &dyn Fn(&Path) -> PathBuf) -> (Fx, Server, PathBuf) {
+fn dispatch_fixture(
+    worker: &dyn Fn(&Path) -> PathBuf,
+    extra: &[(&str, &str)],
+) -> (Fx, Server, PathBuf) {
     let fx = Fx::new();
     let checkout = fx.data.join("checkout");
     std::fs::create_dir_all(&checkout).unwrap();
@@ -357,7 +360,7 @@ fn dispatch_fixture(worker: &dyn Fn(&Path) -> PathBuf) -> (Fx, Server, PathBuf) 
         ],
     );
     let config = stdin_backend("cmd", &prog, true, &fx.escape_env());
-    let server = fx.start(&config, &[]);
+    let server = fx.start(&config, extra);
     (fx, server, repo)
 }
 
@@ -366,23 +369,26 @@ fn a_job_without_write_right_cannot_modify_its_job_directory() {
     if !support::require_sandbox() {
         return;
     }
-    let (fx, mut server, repo) = dispatch_fixture(&|dir| {
-        script(
-            dir,
-            "readonly",
-            "echo x > tryme.txt\n\
+    let (fx, mut server, repo) = dispatch_fixture(
+        &|dir| {
+            script(
+                dir,
+                "readonly",
+                "echo x > tryme.txt\n\
              echo TAMPER-9z >> a.txt\n\
              if [ -f tryme.txt ]; then echo WROTE-NEW; else echo BLOCKED-NEW; fi\n\
              echo \"A-TXT:$(cat a.txt | tr '\\n' ' ')\"\n\
              echo PROBE-DONE",
-            "echo x> tryme.txt\n\
+                "echo x> tryme.txt\n\
              echo TAMPER-9z>> a.txt\n\
              if exist tryme.txt (echo WROTE-NEW) else (echo BLOCKED-NEW)\n\
              set /p first=<a.txt\n\
              echo A-TXT:%first%\n\
              echo PROBE-DONE",
-        )
-    });
+            )
+        },
+        &[],
+    );
     let res = server.call_tool_within(
         "sidekick_dispatch",
         json!({"prompt": "try", "cwd": repo.to_string_lossy(), "dimension": "search"}),
@@ -483,7 +489,7 @@ fn the_ask_channel_works_inside_the_sandbox() {
     if !support::require_sandbox() {
         return;
     }
-    let (_fx, mut server, repo) = dispatch_fixture(&asker);
+    let (_fx, mut server, repo) = dispatch_fixture(&asker, &[]);
     let first = server.call_tool_within(
         "sidekick_dispatch",
         json!({"prompt": "ASKME", "cwd": repo.to_string_lossy(), "dimension": "search", "timeout_s": 60}),
@@ -611,4 +617,19 @@ fn only_the_allow_listed_backend_host_is_reachable() {
         !seen(&blocked, "ping-blocked") && blocked.records().is_empty(),
         "a host outside the allow-list was reached: {text}"
     );
+}
+
+#[test]
+fn a_dispatch_without_a_sandbox_answers_instead_of_hanging() {
+    let (_fx, mut server, repo) = dispatch_fixture(
+        &|dir| script(dir, "idle", "echo IDLE", "echo IDLE"),
+        &[("AGENT_SIDEKICK_SRT", "/nonexistent/agent-sidekick-test/srt")],
+    );
+    let res = server.call_tool_within(
+        "sidekick_dispatch",
+        json!({"prompt": "x", "cwd": repo.to_string_lossy(), "dimension": "search", "timeout_s": 30}),
+        Duration::from_secs(60),
+    );
+    let text = text_of(&res);
+    assert!(text.contains("keine OS-Sandbox"), "{text}");
 }
