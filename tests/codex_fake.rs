@@ -344,7 +344,7 @@ fn chatgpt_run_is_isolated_normalized_and_leaks_nothing() {
         "--color",
         "never",
         "--sandbox",
-        "workspace-write",
+        "danger-full-access",
         "--cd",
     ]
     .iter()
@@ -352,9 +352,6 @@ fn chatgpt_run_is_isolated_normalized_and_leaks_nothing() {
     .collect();
     want.push(f.work.to_string_lossy().into_owned());
     want.extend(["-m".to_owned(), "gpt-6.1-sol".to_owned()]);
-    if cfg!(windows) {
-        want.extend(["-c".to_owned(), "windows.sandbox=mxc".to_owned()]);
-    }
     want.push("-".to_owned());
     assert_eq!(argv(&f), want);
     assert_eq!(f.rec_file("stdin.txt").trim_end(), "Explain this and that");

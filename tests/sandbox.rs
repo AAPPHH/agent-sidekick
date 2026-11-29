@@ -504,7 +504,7 @@ fn fetcher(dir: &Path) -> PathBuf {
         r#"(async () => {
   for (const url of process.argv.slice(2)) {
     try {
-      const r = await fetch(url);
+      const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
       console.log('FETCH ' + url + ' status ' + r.status);
     } catch (e) {
       console.log('FETCH ' + url + ' error ' + e.message + ' ' + (e.cause && e.cause.code));
@@ -554,7 +554,7 @@ fn only_the_allow_listed_backend_host_is_reachable() {
     );
     let hp = home_dir.to_string_lossy().into_owned();
     let mut server = fx.start(&config, &[("HOME", &hp), ("USERPROFILE", &hp)]);
-    let (_, text) = fx.run(&mut server, json!({"prompt": "go"}));
+    let (_, text) = fx.run(&mut server, json!({"prompt": "go", "timeout_s": 100}));
     let seen = |api: &fake_api::FakeApi, needle: &str| {
         api.records().iter().any(|r| r.path.contains(needle))
     };

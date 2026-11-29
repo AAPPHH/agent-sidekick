@@ -187,6 +187,12 @@ fn worker_env(state: &Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     ]
 }
 
+fn unconfined(e: &mut Env) {
+    e.dispatcher.sandbox = agent_sidekick::sandbox::Sandbox::with_status(
+        agent_sidekick::sandbox::Status::unavailable("integrity test: the worker runs unconfined"),
+    );
+}
+
 fn reports(model: &str) -> String {
     format!("echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\",\"modelUsage\":{{\"{model}\":{{\"inputTokens\":10,\"outputTokens\":5,\"costUSD\":0.5}},\"claude-haiku-5-5\":{{\"inputTokens\":1,\"outputTokens\":1,\"costUSD\":0.001}}}}}}'\n")
 }
@@ -351,10 +357,8 @@ async fn write_tests_inverted_path_rule() {
 
 #[tokio::test]
 async fn no_write_right_withholds_tools_and_discards_diff() {
-    if !support::require_sandbox() {
-        return;
-    }
     let mut e = env("m-e", true, 0, "printf 'fn b() {}\\n' > src/b.rs\n");
+    unconfined(&mut e);
     let r = run(&mut e, "m-e", Dimension::WriteCode, "j8").await;
     assert!(!r.write_right && r.write_tools_withheld);
     assert!(r.diff_discarded);
@@ -426,10 +430,8 @@ async fn step_limit_abort_is_a_result() {
 
 #[tokio::test]
 async fn search_job_producing_a_diff_is_blocked() {
-    if !support::require_sandbox() {
-        return;
-    }
     let mut e = env("m-g", true, 40, "printf 'fn b() {}\\n' > src/b.rs\n");
+    unconfined(&mut e);
     let r = run(&mut e, "m-g", Dimension::Search, "j11").await;
     assert_eq!(r.status, Status::Blocked);
     assert!(r.diff_discarded && r.branch.is_none());
@@ -473,7 +475,7 @@ async fn module_scope_bounds_paths() {
 }
 
 #[tokio::test]
-async fn gold_apply_conflict_keeps_branch_and_patch() {
+async fn gold_applies_cleanly_because_the_worker_cannot_touch_the_repository() {
     if !support::require_sandbox() {
         return;
     }
@@ -485,11 +487,13 @@ async fn gold_apply_conflict_keeps_branch_and_patch() {
     );
     let r = run(&mut e, "claude-opus-5-5", Dimension::WriteCode, "j14").await;
     assert_eq!(r.status, Status::Completed);
-    assert!(!r.applied);
-    assert_eq!(r.branch.as_deref(), Some("sidekick/j14"));
-    assert!(r.patch_path.as_ref().unwrap().exists());
-    assert!(r.warnings.iter().any(|w| w.contains("gold apply failed")));
-    assert!(branches(&e.repo).contains("sidekick/j14"));
+    assert_eq!(
+        std::fs::read_to_string(e.repo.join("src/lib.rs")).unwrap(),
+        "fn a() { new }\n",
+        "the sandbox must keep the worker away from the repository outside its worktree"
+    );
+    assert!(r.applied);
+    assert!(r.warnings.iter().all(|w| !w.contains("gold apply failed")));
 }
 
 #[tokio::test]
@@ -505,7 +509,7 @@ async fn gold_key_on_foreign_endpoint_never_applies() {
     );
     let mut b = backend("claude-opus-5-5");
     b.kind = BackendKind::ClaudeEndpoint {
-        base_url: "http://anthropic/v1".into(),
+        base_url: "http://anthropic.example/v1".into(),
         api_key_env: None,
         auth: Default::default(),
         config_dir: PathBuf::from("/cfg"),
@@ -546,6 +550,7 @@ async fn max_turns_abort_cannot_launder_a_violation() {
         0,
         &format!("printf 'fn b() {{}}\\n' > src/b.rs\n{}", max_turns_report()),
     );
+    unconfined(&mut e);
     let r = run(&mut e, "m-j", Dimension::WriteCode, "j17").await;
     assert_eq!(r.status, Status::Blocked);
     assert!(r.diff_discarded);
@@ -679,15 +684,13 @@ async fn proposal_garbage_is_no_patch_without_trust_change() {
 
 #[tokio::test]
 async fn real_diff_without_write_right_stays_blocked_in_proposal_mode() {
-    if !support::require_sandbox() {
-        return;
-    }
     let mut e = env(
         "m-p5",
         true,
         0,
         &format!("printf 'fn b() {{}}\\n' > src/b.rs\n{}", proposal(NEW_FILE)),
     );
+    unconfined(&mut e);
     let r = run(&mut e, "m-p5", Dimension::WriteCode, "p5").await;
     assert_eq!(r.status, Status::Blocked);
     assert!(r.diff_discarded);
@@ -948,6 +951,7 @@ async fn blocked_events_carry_a_mechanical_lesson_as_conclusion() {
         Some("geschützte Pfade im Auftrag nennen; Tests sind unveränderlich")
     );
     let mut e = env("m-l3", true, 0, "printf 'fn b() {}\\n' > src/b.rs\n");
+    unconfined(&mut e);
     run(&mut e, "m-l3", Dimension::WriteCode, "jl3").await;
     assert_eq!(
         e.log.events()[0].conclusion.as_deref(),
