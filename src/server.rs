@@ -1940,9 +1940,7 @@ impl SidekickServer {
             .backends
             .as_ref()
             .map_err(|e| config_invalid_message(e))?;
-        tracing::debug!("prepare_dispatch: opening the data store");
         let store = self.store(snap).await?;
-        tracing::debug!("prepare_dispatch: data store open");
         let base_dir = std::env::current_dir().map_err(|e| {
             format!("Cannot determine the server's current directory: {e}. Pass an absolute 'cwd'.")
         })?;
@@ -1986,9 +1984,7 @@ impl SidekickServer {
             }
             None => format!("j-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         };
-        tracing::debug!("prepare_dispatch: checking the job name");
         self.check_free(&req.cwd, &store.base.join("work"), &job_id)?;
-        tracing::debug!("prepare_dispatch: done");
         let dreq = DispatchRequest {
             prompt: req.prompt.clone(),
             repo: req.cwd.clone(),
@@ -2067,7 +2063,6 @@ impl SidekickServer {
             st.broker.clone(),
             pause.clone(),
         );
-        tracing::debug!("execute_job: starting the ask server");
         let ask_server = match AskServer::start(&dispatcher.work_dir.join("ask"), ask_job.clone()) {
             Ok(s) => s,
             Err(e) => {
@@ -2077,7 +2072,6 @@ impl SidekickServer {
                 ))
             }
         };
-        tracing::debug!("execute_job: ask server started");
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => {

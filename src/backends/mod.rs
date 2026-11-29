@@ -341,7 +341,6 @@ pub struct RawBackend {
     pub env: Option<BTreeMap<String, String>>,
     /// Inherited variables to keep for this backend although they would be removed.
     pub pass_env: Option<Vec<String>>,
-    /// Extra hosts the OS sandbox lets the worker reach (`host`, `*.host`, `host:port`).
     pub sandbox_domains: Option<Vec<String>>,
     /// claude-*: `CLAUDE_CONFIG_DIR` for the agent (`~` is expanded).
     pub config_dir: Option<PathBuf>,
