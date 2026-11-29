@@ -15,6 +15,26 @@ use support::{command_backend, script, text_of, Server};
 /// their `timeout_s`).
 const RUN_WITHIN: Duration = Duration::from_secs(60);
 
+fn sub(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn scripts_dir(dir: &tempfile::TempDir) -> PathBuf {
+    sub(dir, "scripts")
+}
+
+fn work_dir(dir: &tempfile::TempDir) -> PathBuf {
+    sub(dir, "work")
+}
+
+fn cfg(dir: &tempfile::TempDir) -> PathBuf {
+    let path = dir.path().join("cfg");
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
 /// Script that prints `GOOD-RAN` and then the prompt it received: on Unix the argument
 /// count and the first argument, on Windows stdin.
 fn good_script(dir: &Path) -> PathBuf {
@@ -41,8 +61,8 @@ fn hang_script(dir: &Path) -> PathBuf {
 
 /// A temp config dir with `config.toml` and a server started on it.
 fn start(config: &str, dir: &tempfile::TempDir) -> Server {
-    std::fs::write(dir.path().join("config.toml"), config).unwrap();
-    let mut server = Server::start(dir.path(), &[]);
+    std::fs::write(cfg(&dir).join("config.toml"), config).unwrap();
+    let mut server = Server::start(&cfg(&dir), &[]);
     server.initialize();
     server
 }
@@ -237,7 +257,7 @@ fn oauth_to_oauth_fallback_is_rejected() {
     let mut server = start(config, &dir);
     let (is_error, text) = run(
         &mut server,
-        dir.path(),
+        &scripts_dir(&dir),
         json!({"prompt": "hello", "fallback": "second"}),
     );
     assert!(is_error, "{text}");
@@ -248,14 +268,14 @@ fn oauth_to_oauth_fallback_is_rejected() {
 #[test]
 fn invalid_config_refuses_runs() {
     let dir = tempfile::tempdir().unwrap();
-    let good = good_script(dir.path());
+    let good = good_script(&scripts_dir(&dir));
     let config = [
         command_backend("one", &good, true, ""),
         command_backend("two", &good, true, ""),
     ]
     .concat();
     let mut server = start(&config, &dir);
-    let (is_error, text) = run(&mut server, dir.path(), json!({"prompt": "hello"}));
+    let (is_error, text) = run(&mut server, &work_dir(&dir), json!({"prompt": "hello"}));
     assert!(is_error, "{text}");
     assert!(text.starts_with("config.toml is invalid: "), "{text}");
     assert!(text.contains("no run was started"), "{text}");
@@ -294,7 +314,7 @@ fn per_backend_max_concurrent_queues_runs() {
     }
     let dir = tempfile::tempdir().unwrap();
     let slow = script(
-        dir.path(),
+        &scripts_dir(&dir),
         "slow",
         "sleep 6\necho SLOW-DONE",
         "ping -n 7 127.0.0.1 >nul\necho SLOW-DONE",
@@ -307,7 +327,7 @@ fn per_backend_max_concurrent_queues_runs() {
             "tools/call",
             json!({
                 "name": "sidekick_run",
-                "arguments": {"prompt": "hello", "cwd": dir.path().to_string_lossy()}
+                "arguments": {"prompt": "hello", "cwd": work_dir(&dir).to_string_lossy()}
             }),
         )
     };
@@ -385,8 +405,8 @@ fn slow_fixture(dir: &tempfile::TempDir) -> Server {
         command_backend("slow", &slow, false, "max_concurrent = 1\n"),
     ]
     .concat();
-    std::fs::write(dir.path().join("config.toml"), config).unwrap();
-    let mut server = Server::start(dir.path(), &[("AGENT_SIDEKICK_PROGRESS_INTERVAL_S", "1")]);
+    std::fs::write(cfg(&dir).join("config.toml"), config).unwrap();
+    let mut server = Server::start(&cfg(&dir), &[("AGENT_SIDEKICK_PROGRESS_INTERVAL_S", "1")]);
     server.initialize();
     server
 }
@@ -423,7 +443,7 @@ fn progress_while_fallback_is_queued_says_queued_and_stays_within_total() {
     }
     let dir = tempfile::tempdir().unwrap();
     let mut server = slow_fixture(&dir);
-    let holder = hold_slow_slot(&mut server, dir.path());
+    let holder = hold_slow_slot(&mut server, &work_dir(&dir));
 
     let id = server.send_request(
         "tools/call",
@@ -433,7 +453,7 @@ fn progress_while_fallback_is_queued_says_queued_and_stays_within_total() {
                 "prompt": "hello",
                 "fallback": "slow",
                 "timeout_s": 30,
-                "cwd": dir.path().to_string_lossy()
+                "cwd": work_dir(&dir).to_string_lossy()
             },
             "_meta": {"progressToken": "fb-1"}
         }),
@@ -494,7 +514,7 @@ fn stopped_run_still_names_backend() {
     }
     let dir = tempfile::tempdir().unwrap();
     let mut server = slow_fixture(&dir);
-    let holder = hold_slow_slot(&mut server, dir.path());
+    let holder = hold_slow_slot(&mut server, &work_dir(&dir));
 
     // The cwd exists when the run is validated and vanishes while it waits for a slot.
     let gone = dir.path().join("gone");
@@ -678,7 +698,7 @@ fn model_outside_allowlist_is_rejected_without_running() {
     // Neither the primary nor the fallback ran.
     assert!(!text.contains("ARGS-RAN"), "{text}");
     assert!(!text.contains("fallback after"), "{text}");
-    let logs = f.dir.path().join("logs");
+    let logs = cfg(&f.dir).join("logs");
     let run_logs = std::fs::read_dir(&logs)
         .map(|d| {
             d.filter_map(Result::ok)
@@ -774,7 +794,7 @@ fn config_changes_apply_on_the_next_tool_call() {
     assert_eq!(names_of(&report), ["bad"], "{report}");
     assert_eq!(report["config_error"], Value::Null, "{report}");
 
-    let config_file = dir.path().join("config.toml");
+    let config_file = cfg(&dir).join("config.toml");
     let second = format!("{first}{}", command_backend("good", &good, false, ""));
     std::fs::write(&config_file, &second).unwrap();
     let report = backends_of(&mut server);

@@ -21,6 +21,8 @@ jobs:
     env:
       # Safety net: tests must never touch the real OS keyring of the runner.
       AGENT_SIDEKICK_DISABLE_KEYRING: "1"
+      # The OS sandbox is installed below on every runner: no sandbox test may skip silently.
+      AGENT_SIDEKICK_REQUIRE_SANDBOX: "1"
     steps:
       - uses: actions/checkout@v5
 
@@ -30,6 +32,30 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install the OS sandbox runtime
+        run: npm install -g @anthropic-ai/sandbox-runtime@0.0.83
+
+      - name: Sandbox prerequisites (linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat ripgrep
+          # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; bubblewrap needs them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Sandbox prerequisites (macos)
+        if: runner.os == 'macOS'
+        run: brew install ripgrep
+
+      - name: Sandbox prerequisites (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: srt windows-install --skip-profile-grant
+
       - name: cargo fmt --check
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
@@ -37,8 +63,11 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: OS sandbox is available
+        run: cargo run --locked --quiet -- sandbox-check
+
       - name: cargo test
-        run: cargo test --locked --all-targets
+        run: cargo test --locked --all-targets --no-fail-fast
 
   lint-scripts:
     name: lint install scripts
