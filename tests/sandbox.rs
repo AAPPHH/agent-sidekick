@@ -643,3 +643,67 @@ fn a_dispatch_without_a_sandbox_answers_instead_of_hanging() {
     let text = text_of(&res);
     assert!(text.contains("keine OS-Sandbox"), "{text}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_harness_installed_under_home_runs_and_other_home_secrets_stay_hidden() {
+    use std::os::unix::fs::PermissionsExt;
+    if !support::require_sandbox() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cfg = dir.path().join("cfg");
+    let work = dir.path().join("work");
+    let real_bin = home.join(".nvm/versions/node/v24.0.0/bin");
+    let link_dir = home.join(".local/bin");
+    let state = home.join(".claude-sidekick");
+    let ssh = home.join(".ssh");
+    for d in [&cfg, &work, &real_bin, &link_dir, &state, &ssh] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(ssh.join("id_test"), SECRET).unwrap();
+    let claude = real_bin.join("claude");
+    std::fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\necho CLAUDE-OK\necho kept > \"$CLAUDE_CONFIG_DIR/state.txt\"\ncat '{}' 2>&1\necho DONE\n",
+            ssh.join("id_test").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let linked = link_dir.join("claude");
+    std::os::unix::fs::symlink(&claude, &linked).unwrap();
+    let mut server = Server::start(
+        &cfg,
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_SIDEKICK_CLAUDE", linked.to_str().unwrap()),
+            ("AGENT_SIDEKICK_CLAUDE_CONFIG_DIR", state.to_str().unwrap()),
+            (
+                "AGENT_SIDEKICK_TOKEN",
+                "sk-ant-oat01-HOMELAYOUT-0123456789abcdef",
+            ),
+        ],
+    );
+    server.initialize();
+    let res = server.call_tool_within(
+        "sidekick_run",
+        json!({"prompt": "go", "cwd": work.to_string_lossy()}),
+        RUN_WITHIN,
+    );
+    let text = text_of(&res);
+    assert!(
+        text.contains("CLAUDE-OK") && text.contains("DONE"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("state.txt"))
+            .unwrap()
+            .trim(),
+        "kept",
+        "{text}"
+    );
+    assert!(!text.contains(SECRET), "a secret under home leaked: {text}");
+}
