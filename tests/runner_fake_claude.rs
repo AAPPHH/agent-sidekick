@@ -125,7 +125,9 @@ async fn propagates_args_env_exit_code_and_redacts() {
     {
         let args = t.lines().find_map(|l| l.strip_prefix("ARGS:")).unwrap();
         assert!(
-            args.starts_with("-p --max-turns 4 --model sonnet --allowedTools Read"),
+            args.starts_with(
+                "-p --max-turns 4 --strict-mcp-config --model sonnet --allowedTools Read"
+            ),
             "{args}"
         );
         assert!(args.contains("Bash(git:*)"), "{args}");
