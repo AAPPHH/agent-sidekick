@@ -22,6 +22,7 @@ pub struct Server {
     /// Responses that arrived while waiting for another request.
     stashed: HashMap<u64, Value>,
     config_dir: PathBuf,
+    stderr_path: PathBuf,
     _data: tempfile::TempDir,
 }
 
@@ -30,6 +31,8 @@ impl Server {
     /// no inherited token or claude override).
     pub fn start(config_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("data dir");
+        let stderr_path = data.path().join("server-stderr.log");
+        let stderr = std::fs::File::create(&stderr_path).expect("stderr file");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-sidekick"));
         cmd.arg("serve")
             .env("AGENT_SIDEKICK_CONFIG_DIR", config_dir)
@@ -43,7 +46,7 @@ impl Server {
             .env_remove("AGENT_SIDEKICK_CLAUDE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(stderr));
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -66,6 +69,7 @@ impl Server {
             next_id: 1,
             stashed: HashMap::new(),
             config_dir: config_dir.to_path_buf(),
+            stderr_path,
             _data: data,
         }
     }
@@ -125,8 +129,9 @@ impl Server {
             .map(|e| e.path())
             .collect();
         files.sort();
+        files.push(self.stderr_path.clone());
         let mut out = String::new();
-        for f in files.iter().rev().take(4) {
+        for f in files.iter().rev().take(5) {
             let text = std::fs::read_to_string(f).unwrap_or_default();
             let start = text.len().saturating_sub(2500);
             let start = (start..text.len())

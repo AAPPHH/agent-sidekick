@@ -103,7 +103,10 @@ impl Fx {
     fn start(&self, config: &str, extra: &[(&str, &str)]) -> Server {
         std::fs::write(self.cfg.join("config.toml"), config).unwrap();
         let data = self.data.to_string_lossy().into_owned();
-        let mut env = vec![("AGENT_SIDEKICK_DATA_DIR", data.as_str())];
+        let mut env = vec![
+            ("AGENT_SIDEKICK_DATA_DIR", data.as_str()),
+            ("AGENT_SIDEKICK_LOG", "info,agent_sidekick=debug"),
+        ];
         env.extend_from_slice(extra);
         let mut server = Server::start(&self.cfg, &env);
         server.initialize();
@@ -520,6 +523,7 @@ const raw = (target) => new Promise((resolve) => {
   sock.on('error', (e) => { console.log('RAW ' + target + ' error ' + e.message); resolve(); });
 });
 (async () => {
+  try { console.log('RAW tmp ' + require('fs').readdirSync('/tmp').filter((n) => /sock|claude|srt/.test(n)).join(' ')); } catch (e) { console.log('RAW tmp ' + e.message); }
   console.log('PROXY-ENV ' + JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([k]) => /proxy/i.test(k)))));
   for (const url of process.argv.slice(2)) await raw(url);
   for (const url of process.argv.slice(2)) {
