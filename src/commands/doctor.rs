@@ -104,7 +104,20 @@ pub(crate) fn run_checks() -> Vec<Check> {
         ));
     }
     checks.push(check_logs_dir());
+    checks.push(check_sandbox(&cfg));
     checks
+}
+
+fn check_sandbox(cfg: &Config) -> Check {
+    const NAME: &str = "OS sandbox";
+    match crate::sandbox::Sandbox::new(cfg.sandbox.clone()).status() {
+        crate::sandbox::Status::Available(info) => Check::ok(NAME, info.describe()),
+        crate::sandbox::Status::Unavailable { reason, hint } => Check::warn(
+            NAME,
+            format!("{reason}; jobs run without write rights"),
+            hint,
+        ),
+    }
 }
 
 /// Whether a missing claude executable is a failure. It is not when the Codex CLI is

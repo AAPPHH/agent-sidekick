@@ -9,46 +9,30 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use support::{text_of, Server};
+use support::{command_backend, script, text_of, Server};
 
 /// Deadline for a single run (scripts finish in well under a second, or are killed after
 /// their `timeout_s`).
 const RUN_WITHIN: Duration = Duration::from_secs(60);
 
-/// Writes an executable script `name` with `unix` (sh) or `windows` (cmd) as its body.
-fn script(dir: &Path, name: &str, unix: &str, windows: &str) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = windows;
-        let path = dir.join(format!("{name}.sh"));
-        std::fs::write(&path, format!("#!/bin/sh\n{unix}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-    #[cfg(windows)]
-    {
-        let _ = unix;
-        let path = dir.join(format!("{name}.cmd"));
-        let body = windows.replace('\n', "\r\n");
-        std::fs::write(&path, format!("@echo off\r\n{body}\r\n")).unwrap();
-        path
-    }
+fn sub(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
-/// `[backends.<name>]` for a command backend running `program`. Unix: the prompt is the
-/// single argument `{prompt}`; Windows (.cmd): the prompt goes via stdin.
-fn command_backend(name: &str, program: &Path, default: bool, extra: &str) -> String {
-    let program = program.to_string_lossy();
-    let invocation = if cfg!(windows) && program.ends_with(".cmd") {
-        format!("command = ['{program}']\nprompt_via_stdin = true\n")
-    } else {
-        format!("command = ['{program}', '{{prompt}}']\n")
-    };
-    format!(
-        "[backends.{name}]\ntype = \"command\"\ndescription = \"{name} test backend\"\n\
-         default = {default}\ncost = \"free\"\n{invocation}{extra}\n"
-    )
+fn scripts_dir(dir: &tempfile::TempDir) -> PathBuf {
+    sub(dir, "scripts")
+}
+
+fn work_dir(dir: &tempfile::TempDir) -> PathBuf {
+    sub(dir, "work")
+}
+
+fn cfg(dir: &tempfile::TempDir) -> PathBuf {
+    let path = dir.path().join("cfg");
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
 /// Script that prints `GOOD-RAN` and then the prompt it received: on Unix the argument
@@ -77,8 +61,8 @@ fn hang_script(dir: &Path) -> PathBuf {
 
 /// A temp config dir with `config.toml` and a server started on it.
 fn start(config: &str, dir: &tempfile::TempDir) -> Server {
-    std::fs::write(dir.path().join("config.toml"), config).unwrap();
-    let mut server = Server::start(dir.path(), &[]);
+    std::fs::write(cfg(dir).join("config.toml"), config).unwrap();
+    let mut server = Server::start(&cfg(dir), &[]);
     server.initialize();
     server
 }
@@ -122,6 +106,9 @@ fn fixture() -> Fixture {
 
 #[test]
 fn fallback_after_nonzero_exit_reports_primary_run() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let (is_error, text) = run(
         &mut f.server,
@@ -155,6 +142,9 @@ fn fallback_after_nonzero_exit_reports_primary_run() {
 
 #[test]
 fn fallback_when_primary_program_is_missing() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let (is_error, text) = run(
         &mut f.server,
@@ -184,6 +174,9 @@ fn fallback_when_primary_program_is_missing() {
 
 #[test]
 fn no_fallback_after_timeout() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let started = Instant::now();
     let (is_error, text) = run(
@@ -201,6 +194,9 @@ fn no_fallback_after_timeout() {
 
 #[test]
 fn failing_primary_without_fallback_is_an_error() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let (is_error, text) = run(&mut f.server, &f.work, json!({"prompt": "hello"}));
     assert!(is_error, "{text}");
@@ -261,7 +257,7 @@ fn oauth_to_oauth_fallback_is_rejected() {
     let mut server = start(config, &dir);
     let (is_error, text) = run(
         &mut server,
-        dir.path(),
+        &scripts_dir(&dir),
         json!({"prompt": "hello", "fallback": "second"}),
     );
     assert!(is_error, "{text}");
@@ -272,14 +268,14 @@ fn oauth_to_oauth_fallback_is_rejected() {
 #[test]
 fn invalid_config_refuses_runs() {
     let dir = tempfile::tempdir().unwrap();
-    let good = good_script(dir.path());
+    let good = good_script(&scripts_dir(&dir));
     let config = [
         command_backend("one", &good, true, ""),
         command_backend("two", &good, true, ""),
     ]
     .concat();
     let mut server = start(&config, &dir);
-    let (is_error, text) = run(&mut server, dir.path(), json!({"prompt": "hello"}));
+    let (is_error, text) = run(&mut server, &work_dir(&dir), json!({"prompt": "hello"}));
     assert!(is_error, "{text}");
     assert!(text.starts_with("config.toml is invalid: "), "{text}");
     assert!(text.contains("no run was started"), "{text}");
@@ -313,9 +309,12 @@ fn backend_line(server: &mut Server, name: &str) -> String {
 
 #[test]
 fn per_backend_max_concurrent_queues_runs() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let slow = script(
-        dir.path(),
+        &scripts_dir(&dir),
         "slow",
         "sleep 6\necho SLOW-DONE",
         "ping -n 7 127.0.0.1 >nul\necho SLOW-DONE",
@@ -328,7 +327,7 @@ fn per_backend_max_concurrent_queues_runs() {
             "tools/call",
             json!({
                 "name": "sidekick_run",
-                "arguments": {"prompt": "hello", "cwd": dir.path().to_string_lossy()}
+                "arguments": {"prompt": "hello", "cwd": work_dir(&dir).to_string_lossy()}
             }),
         )
     };
@@ -359,6 +358,9 @@ fn per_backend_max_concurrent_queues_runs() {
 
 #[test]
 fn prompt_with_shell_metacharacters_arrives_unchanged() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let prompt = if cfg!(windows) {
         r#"a & b | c > out.txt "q" %PATH% ^x !y! {cwd} (z)"#
@@ -403,8 +405,8 @@ fn slow_fixture(dir: &tempfile::TempDir) -> Server {
         command_backend("slow", &slow, false, "max_concurrent = 1\n"),
     ]
     .concat();
-    std::fs::write(dir.path().join("config.toml"), config).unwrap();
-    let mut server = Server::start(dir.path(), &[("AGENT_SIDEKICK_PROGRESS_INTERVAL_S", "1")]);
+    std::fs::write(cfg(dir).join("config.toml"), config).unwrap();
+    let mut server = Server::start(&cfg(dir), &[("AGENT_SIDEKICK_PROGRESS_INTERVAL_S", "1")]);
     server.initialize();
     server
 }
@@ -436,9 +438,12 @@ fn wait_backend_line(server: &mut Server, name: &str, needle: &str) {
 
 #[test]
 fn progress_while_fallback_is_queued_says_queued_and_stays_within_total() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut server = slow_fixture(&dir);
-    let holder = hold_slow_slot(&mut server, dir.path());
+    let holder = hold_slow_slot(&mut server, &work_dir(&dir));
 
     let id = server.send_request(
         "tools/call",
@@ -448,7 +453,7 @@ fn progress_while_fallback_is_queued_says_queued_and_stays_within_total() {
                 "prompt": "hello",
                 "fallback": "slow",
                 "timeout_s": 30,
-                "cwd": dir.path().to_string_lossy()
+                "cwd": work_dir(&dir).to_string_lossy()
             },
             "_meta": {"progressToken": "fb-1"}
         }),
@@ -504,9 +509,12 @@ fn progress_while_fallback_is_queued_says_queued_and_stays_within_total() {
 
 #[test]
 fn stopped_run_still_names_backend() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut server = slow_fixture(&dir);
-    let holder = hold_slow_slot(&mut server, dir.path());
+    let holder = hold_slow_slot(&mut server, &work_dir(&dir));
 
     // The cwd exists when the run is validated and vanishes while it waits for a slot.
     let gone = dir.path().join("gone");
@@ -612,6 +620,9 @@ fn assert_model_arg(text: &str, model: &str) {
 
 #[test]
 fn model_is_passed_as_one_argument() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = model_fixture();
     // Default model.
     let (is_error, text) = run(&mut f.server, &f.work, json!({"prompt": "hello"}));
@@ -687,7 +698,7 @@ fn model_outside_allowlist_is_rejected_without_running() {
     // Neither the primary nor the fallback ran.
     assert!(!text.contains("ARGS-RAN"), "{text}");
     assert!(!text.contains("fallback after"), "{text}");
-    let logs = f.dir.path().join("logs");
+    let logs = cfg(&f.dir).join("logs");
     let run_logs = std::fs::read_dir(&logs)
         .map(|d| {
             d.filter_map(Result::ok)
@@ -703,6 +714,9 @@ fn model_outside_allowlist_is_rejected_without_running() {
 
 #[test]
 fn fallback_uses_its_default_when_model_not_offered() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = model_fixture();
     // `bad` ignores the model (no {model}) and fails; `other` does not offer the model.
     let (is_error, text) = run(
@@ -765,6 +779,9 @@ fn names_of(report: &Value) -> Vec<String> {
 
 #[test]
 fn config_changes_apply_on_the_next_tool_call() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let scripts = dir.path().join("scripts");
     let work = dir.path().join("work");
@@ -777,7 +794,7 @@ fn config_changes_apply_on_the_next_tool_call() {
     assert_eq!(names_of(&report), ["bad"], "{report}");
     assert_eq!(report["config_error"], Value::Null, "{report}");
 
-    let config_file = dir.path().join("config.toml");
+    let config_file = cfg(&dir).join("config.toml");
     let second = format!("{first}{}", command_backend("good", &good, false, ""));
     std::fs::write(&config_file, &second).unwrap();
     let report = backends_of(&mut server);

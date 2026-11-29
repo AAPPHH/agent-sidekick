@@ -11,6 +11,8 @@
 #[path = "support/fake_api.rs"]
 mod fake_api;
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -90,10 +92,10 @@ fn fake_opencode(dir: &Path) -> PathBuf {
          for /f \"tokens=1 delims==\" %%k in ('set') do >>\"%out%\\env-names.txt\" echo %%k\n\
          findstr \"^\" > \"%out%\\stdin.txt\"\n\
          >\"%out%\\cwd.txt\" cd\n\
-         copy /y \"%XDG_CONFIG_HOME%\\opencode\\opencode.json\" \"%out%\\opencode.json\" >nul\n\
+         copy /y \"%XDG_CONFIG_HOME%\\opencode\\opencode.json\" \"%out%\\opencode.json\" >nul || echo COPYFAIL\n\
          {iso}\
          if defined AGENT_SIDEKICK_PROVIDER_KEY >\"%out%\\key-present.txt\" echo yes\n\
-         for %%d in (\"%USERPROFILE%\" \"%APPDATA%\" \"%LOCALAPPDATA%\" \"%XDG_DATA_HOME%\" \"%XDG_STATE_HOME%\" \"%XDG_CACHE_HOME%\" \"%TMP%\" \"%npm_config_cache%\") do type nul > \"%%~d\\written-by-fake-opencode\"\n\
+         for %%d in (\"%HOME%\" \"%XDG_DATA_HOME%\" \"%XDG_STATE_HOME%\" \"%XDG_CACHE_HOME%\" \"%npm_config_cache%\") do type nul > \"%%~d\\written-by-fake-opencode\" || echo WRITEFAIL %%~d\n\
          type \"%FAKE_OC_CANNED%\"\n\
          if defined FAKE_OC_EXIT exit /b %FAKE_OC_EXIT%\n\
          exit /b 0\n"
@@ -201,7 +203,11 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("cfg");
         let work = dir.path().join("work");
-        let rec = dir.path().join("rec");
+        let rec = config_dir
+            .join("opencode")
+            .join("oc")
+            .join("home")
+            .join("rec");
         let real_home = dir.path().join("real-home");
         let bin = dir.path().join("bin");
         for d in [&config_dir, &work, &real_home, &bin] {
@@ -222,7 +228,11 @@ impl Fixture {
 
     /// `[backends.oc]` running the fake with `canned` output and exit code.
     fn oc_backend(&self, default: bool, canned: &str, exit: u8) -> String {
-        let canned_path = self.dir.path().join(format!("canned-{}.jsonl", exit));
+        let canned_path = self
+            .dir
+            .path()
+            .join("bin")
+            .join(format!("canned-{}.jsonl", exit));
         std::fs::write(&canned_path, canned).unwrap();
         format!(
             "[backends.oc]\nharness = \"opencode\"\nprovider = \"openai-compatible\"\n\
@@ -324,6 +334,9 @@ fn assert_no_secrets_below(dir: &Path) {
 
 #[test]
 fn opencode_run_is_isolated_normalized_and_leaks_nothing() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     let mut server = f.start(&f.oc_backend(true, &answer_lines(ANSWER), 0), &[]);
     let before = files_below(&f.config_dir);
@@ -404,6 +417,12 @@ fn opencode_run_is_isolated_normalized_and_leaks_nothing() {
     let base = f.base();
     for line in f.rec_file("iso.txt").lines() {
         let (name, value) = line.split_once('=').unwrap();
+        if matches!(
+            name,
+            "TEMP" | "TMP" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA"
+        ) {
+            continue;
+        }
         let value = PathBuf::from(value.trim());
         assert!(
             value.starts_with(&base),
@@ -487,8 +506,11 @@ fn key_echoed_by_the_agent_is_redacted() {
 
 #[test]
 fn no_answer_counts_as_failure_and_falls_back_to_command() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
-    let (_good, invocation) = good_script(f.dir.path());
+    let (_good, invocation) = good_script(&f.dir.path().join("bin"));
     let config = format!(
         "{}\n[backends.good]\nharness = \"command\"\ndescription = \"good\"\n{invocation}",
         f.oc_backend(true, &rejected_lines(), 0)
@@ -521,8 +543,11 @@ fn no_answer_counts_as_failure_and_falls_back_to_command() {
 
 #[test]
 fn rate_limit_falls_back_to_command() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
-    let (_good, invocation) = good_script(f.dir.path());
+    let (_good, invocation) = good_script(&f.dir.path().join("bin"));
     let config = format!(
         "{}\n[backends.good]\nharness = \"command\"\ndescription = \"good\"\n{invocation}",
         f.oc_backend(true, &rate_limit_lines(), 0)
@@ -550,8 +575,11 @@ fn rate_limit_falls_back_to_command() {
 
 #[test]
 fn rate_limited_backend_cools_down() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
-    let (_good, invocation) = good_script(f.dir.path());
+    let (_good, invocation) = good_script(&f.dir.path().join("bin"));
     let canned = ev(
         json!({"type":"error","sessionID":"s1","error":{"name":"APIError","data":{"message":"Rate limit reached. Please try again in 30s","statusCode":429}}}),
     ) + "\n";
@@ -677,8 +705,11 @@ fn usage_counts_all_steps_of_a_long_run() {
 
 #[test]
 fn claude_falls_back_to_opencode_and_the_oauth_token_stays_behind() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
-    let claude = failing_claude(f.dir.path());
+    let claude = failing_claude(&f.dir.path().join("bin"));
     let config = format!(
         "[backends.sidekick]\nharness = \"claude\"\ndescription = \"claude account\"\naccount = \"claude-user@example.com\"\n\
          default = true\nconfig_dir = '{}'\n\n{}",

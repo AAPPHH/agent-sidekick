@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,6 +21,7 @@ const TEST: &str = "assert!(1 == 1);\n";
 
 struct Env {
     dir: tempfile::TempDir,
+    args: PathBuf,
     repo: PathBuf,
     dispatcher: Dispatcher,
     log: SessionLog,
@@ -34,6 +37,10 @@ fn sh(dir: &Path, args: &[&str]) {
     assert!(s.success());
 }
 
+fn state_root() -> PathBuf {
+    std::env::temp_dir().join("sk-dispatch-fake")
+}
+
 fn backend(model: &str) -> Backend {
     Backend {
         name: "fake".into(),
@@ -46,9 +53,10 @@ fn backend(model: &str) -> Backend {
         models: None,
         env: BTreeMap::new(),
         pass_env: Vec::new(),
+        sandbox_domains: Vec::new(),
         implicit: false,
         kind: BackendKind::ClaudeOauth {
-            config_dir: PathBuf::from("/cfg"),
+            config_dir: state_root(),
             permissions: Default::default(),
         },
         foreign_secret_env: Vec::new(),
@@ -129,10 +137,13 @@ fn env(model: &str, register: bool, accepted: usize, action: &str) -> Env {
         )
         .unwrap();
     }
-    let args_file = dir.path().join("args.txt");
-    let action_file = dir.path().join("action.sh");
+    let state = state_root().join(uuid::Uuid::new_v4().simple().to_string());
+    std::fs::create_dir_all(&state).unwrap();
+    let args_file = state.join("args.txt");
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    let action_file = dir.path().join("bin/action.sh");
     std::fs::write(&action_file, action).unwrap();
-    let claude = dir.path().join("claude");
+    let claude = dir.path().join("bin/claude");
     std::fs::write(
         &claude,
         format!(
@@ -157,20 +168,36 @@ fn env(model: &str, register: bool, accepted: usize, action: &str) -> Env {
             Ok(claude_launch(
                 &claude,
                 req,
-                vec![],
+                worker_env(&state),
                 Secrets::new::<[&str; 0], &str>([]),
                 vec![],
                 b.claude_permissions().unwrap(),
             ))
         }),
+        sandbox: agent_sidekick::sandbox::Sandbox::default()
+            .with_exe(env!("CARGO_BIN_EXE_agent-sidekick").into()),
     };
     let log = SessionLog::open(&data_root, &local, "me", "sess").unwrap();
     Env {
         dir,
+        args: args_file,
         repo,
         dispatcher,
         log,
     }
+}
+
+fn worker_env(state: &Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vec![
+        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+        ("XDG_STATE_HOME".into(), state.into()),
+    ]
+}
+
+fn unconfined(e: &mut Env) {
+    e.dispatcher.sandbox = agent_sidekick::sandbox::Sandbox::with_status(
+        agent_sidekick::sandbox::Status::unavailable("integrity test: the worker runs unconfined"),
+    );
 }
 
 fn reports(model: &str) -> String {
@@ -239,6 +266,9 @@ async fn unregistered_is_rejected() {
 
 #[tokio::test]
 async fn write_code_blocked_on_removed_term_and_discarded() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "m-a",
         true,
@@ -264,6 +294,9 @@ async fn write_code_blocked_on_removed_term_and_discarded() {
 
 #[tokio::test]
 async fn write_code_blocked_on_protected_path() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env("m-b", true, 40, "printf 'x\\n' > tests/new.rs\n");
     let r = run(&mut e, "m-b", Dimension::WriteCode, "j3").await;
     assert_eq!(r.status, Status::Blocked);
@@ -275,6 +308,9 @@ async fn write_code_blocked_on_protected_path() {
 
 #[tokio::test]
 async fn write_code_clean_diff_returns_branch_and_patch() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env("m-c", true, 40, "printf 'fn b() {}\\n' > src/b.rs\n");
     let r = run(&mut e, "m-c", Dimension::WriteCode, "j4").await;
     assert_eq!(r.status, Status::Completed);
@@ -299,6 +335,9 @@ async fn write_code_clean_diff_returns_branch_and_patch() {
 
 #[tokio::test]
 async fn write_tests_inverted_path_rule() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "m-d",
         true,
@@ -326,6 +365,7 @@ async fn write_tests_inverted_path_rule() {
 #[tokio::test]
 async fn no_write_right_withholds_tools_and_discards_diff() {
     let mut e = env("m-e", true, 0, "printf 'fn b() {}\\n' > src/b.rs\n");
+    unconfined(&mut e);
     let r = run(&mut e, "m-e", Dimension::WriteCode, "j8").await;
     assert!(!r.write_right && r.write_tools_withheld);
     assert!(r.diff_discarded);
@@ -338,7 +378,7 @@ async fn no_write_right_withholds_tools_and_discards_diff() {
         .contains("without write right"));
     assert_eq!(e.log.events()[0].outcome, Outcome::Blocked);
     assert!(r.branch.is_none() && branches(&e.repo).is_empty());
-    let args = std::fs::read_to_string(e.dir.path().join("args.txt")).unwrap();
+    let args = std::fs::read_to_string(e.args.clone()).unwrap();
     let lines: Vec<&str> = args.lines().collect();
     let at = lines
         .iter()
@@ -352,6 +392,9 @@ async fn no_write_right_withholds_tools_and_discards_diff() {
 
 #[tokio::test]
 async fn gold_applies_directly_and_only_warns() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "claude-opus-5-5",
         true,
@@ -377,6 +420,9 @@ async fn gold_applies_directly_and_only_warns() {
 
 #[tokio::test]
 async fn step_limit_abort_is_a_result() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "m-f",
         true,
@@ -392,6 +438,7 @@ async fn step_limit_abort_is_a_result() {
 #[tokio::test]
 async fn search_job_producing_a_diff_is_blocked() {
     let mut e = env("m-g", true, 40, "printf 'fn b() {}\\n' > src/b.rs\n");
+    unconfined(&mut e);
     let r = run(&mut e, "m-g", Dimension::Search, "j11").await;
     assert_eq!(r.status, Status::Blocked);
     assert!(r.diff_discarded && r.branch.is_none());
@@ -402,6 +449,9 @@ async fn search_job_producing_a_diff_is_blocked() {
 
 #[tokio::test]
 async fn module_scope_bounds_paths() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "m-h",
         true,
@@ -433,13 +483,28 @@ async fn module_scope_bounds_paths() {
 
 #[tokio::test]
 async fn gold_apply_conflict_keeps_branch_and_patch() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "claude-opus-5-5",
         true,
         0,
-        &format!("printf 'fn a() {{ new }}\\n' > src/lib.rs\nprintf 'fn a() {{ other }}\\n' > ../../../repo/src/lib.rs\n{}", reports("claude-opus-5-5")),
+        &format!(
+            "printf 'fn a() {{ new }}\\n' > src/lib.rs\nsleep 2\n{}",
+            reports("claude-opus-5-5")
+        ),
     );
-    let r = run(&mut e, "claude-opus-5-5", Dimension::WriteCode, "j14").await;
+    let lib = e.repo.join("src/lib.rs");
+    let req = request(&e, Dimension::WriteCode, "j14");
+    let b = backend("claude-opus-5-5");
+    let (r, _) = tokio::join!(
+        async { e.dispatcher.dispatch(&b, &req, &mut e.log).await.unwrap() },
+        async {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            std::fs::write(&lib, "fn a() { other }\n").unwrap();
+        }
+    );
     assert_eq!(r.status, Status::Completed);
     assert!(!r.applied);
     assert_eq!(r.branch.as_deref(), Some("sidekick/j14"));
@@ -450,12 +515,8 @@ async fn gold_apply_conflict_keeps_branch_and_patch() {
 
 #[tokio::test]
 async fn gold_key_on_foreign_endpoint_never_applies() {
-    let mut e = env(
-        "claude-opus-5-5",
-        true,
-        0,
-        "printf 'fn b() {}\\n' > src/b.rs\n",
-    );
+    let mut e = env("claude-opus-5-5", true, 0, &proposal(NEW_FILE));
+    unconfined(&mut e);
     let mut b = backend("claude-opus-5-5");
     b.kind = BackendKind::ClaudeEndpoint {
         base_url: "http://anthropic/v1".into(),
@@ -476,6 +537,9 @@ async fn gold_key_on_foreign_endpoint_never_applies() {
 
 #[tokio::test]
 async fn max_turns_abort_cannot_launder_a_violation() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "m-i",
         true,
@@ -496,6 +560,7 @@ async fn max_turns_abort_cannot_launder_a_violation() {
         0,
         &format!("printf 'fn b() {{}}\\n' > src/b.rs\n{}", max_turns_report()),
     );
+    unconfined(&mut e);
     let r = run(&mut e, "m-j", Dimension::WriteCode, "j17").await;
     assert_eq!(r.status, Status::Blocked);
     assert!(r.diff_discarded);
@@ -503,6 +568,9 @@ async fn max_turns_abort_cannot_launder_a_violation() {
 
 #[tokio::test]
 async fn protected_glob_matches_ancestor_directories() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "m-k",
         true,
@@ -519,6 +587,9 @@ async fn protected_glob_matches_ancestor_directories() {
 
 #[tokio::test]
 async fn term_moved_between_non_ascii_files_is_a_removal() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env("m-l", true, 40, "printf 'fn a() {}\\n' > src/\u{e4}.rs\nprintf 'fn a() { assert!(x); assert!(y); }\\n' > src/\u{f6}.rs\n");
     std::fs::write(e.repo.join("src/\u{e4}.rs"), SRC).unwrap();
     std::fs::write(e.repo.join("src/\u{f6}.rs"), SRC).unwrap();
@@ -549,7 +620,8 @@ async fn term_moved_between_non_ascii_files_is_a_removal() {
 
 fn proposal(body: &str) -> String {
     format!(
-        "cat <<'PATCHEOF'\nI propose this.\n<<<SIDEKICK-PATCH\n{body}SIDEKICK-PATCH>>>\nPATCHEOF\n"
+        "printf '%s\\n' 'I propose this.' '<<<SIDEKICK-PATCH'\nprintf '%s' '{}'\nprintf '%s\\n' 'SIDEKICK-PATCH>>>'\n",
+        body.replace('\'', "'\\''")
     )
 }
 
@@ -571,7 +643,7 @@ async fn proposal_mode_returns_patch_without_applying_to_the_target() {
     assert!(!e.repo.join("src/b.rs").exists());
     assert_eq!(e.log.events().len(), 1);
     assert_eq!(e.log.events()[0].outcome, Outcome::Note);
-    let args = std::fs::read_to_string(e.dir.path().join("args.txt")).unwrap();
+    let args = std::fs::read_to_string(e.args.clone()).unwrap();
     assert!(args.contains("<<<SIDEKICK-PATCH"));
     assert!(args.lines().any(|l| l == "--disallowedTools"));
 }
@@ -629,6 +701,7 @@ async fn real_diff_without_write_right_stays_blocked_in_proposal_mode() {
         0,
         &format!("printf 'fn b() {{}}\\n' > src/b.rs\n{}", proposal(NEW_FILE)),
     );
+    unconfined(&mut e);
     let r = run(&mut e, "m-p5", Dimension::WriteCode, "p5").await;
     assert_eq!(r.status, Status::Blocked);
     assert!(r.diff_discarded);
@@ -638,6 +711,9 @@ const GOLD_EDIT: &str = "printf 'fn b() {}\\n' > src/b.rs\n";
 
 #[tokio::test]
 async fn gold_with_the_wrong_model_is_returned_as_branch() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "claude-opus-5-5",
         true,
@@ -660,6 +736,9 @@ async fn gold_with_the_wrong_model_is_returned_as_branch() {
 
 #[tokio::test]
 async fn gold_without_a_reported_model_is_unverified_and_not_applied() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env("claude-opus-5-5", true, 0, GOLD_EDIT);
     let r = run(&mut e, "claude-opus-5-5", Dimension::WriteCode, "g2").await;
     assert!(!r.applied && r.branch.is_some());
@@ -673,6 +752,9 @@ async fn gold_without_a_reported_model_is_unverified_and_not_applied() {
 
 #[tokio::test]
 async fn gold_unverified_still_enforces_protected_paths() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env("claude-opus-5-5", true, 0, "printf 'x\\n' > tests/new.rs\n");
     let r = run(&mut e, "claude-opus-5-5", Dimension::WriteCode, "g3").await;
     assert_eq!(r.status, Status::Blocked);
@@ -680,6 +762,9 @@ async fn gold_unverified_still_enforces_protected_paths() {
 
 #[tokio::test]
 async fn aliases_resolve_to_registry_ids_and_the_cli_gets_the_full_id() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "claude-opus-5-5",
         true,
@@ -689,7 +774,7 @@ async fn aliases_resolve_to_registry_ids_and_the_cli_gets_the_full_id() {
     let r = run(&mut e, "opus", Dimension::WriteCode, "g4").await;
     assert_eq!(r.model_id, key("claude-opus-5-5").model_id());
     assert!(r.applied, "{:?}", r.warnings);
-    let args = std::fs::read_to_string(e.dir.path().join("args.txt")).unwrap();
+    let args = std::fs::read_to_string(e.args.clone()).unwrap();
     let lines: Vec<&str> = args.lines().collect();
     let at = lines.iter().position(|l| *l == "--model").unwrap();
     assert_eq!(lines[at + 1], "claude-opus-5-5");
@@ -744,6 +829,9 @@ fn alias_table_and_default_model_resolution() {
 
 #[tokio::test]
 async fn worker_text_mentioning_the_max_turns_token_is_not_an_abort() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "m-t1",
         true,
@@ -774,13 +862,16 @@ async fn worker_text_mentioning_the_max_turns_token_is_not_an_abort() {
 
 #[tokio::test]
 async fn proposal_with_a_violation_is_blocked_even_when_the_worker_text_claims_max_turns() {
+    if !support::require_sandbox() {
+        return;
+    }
     let text = format!("<<<SIDEKICK-PATCH\n{DROP_ASSERT}SIDEKICK-PATCH>>>\nerror_max_turns");
     let json = serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": text}).to_string();
     let mut e = env(
         "m-t2",
         true,
         0,
-        &format!("cat <<'JSONEOF'\n{json}\nJSONEOF\n"),
+        &format!("printf '%s\\n' '{}'\n", json.replace('\'', "'\\''")),
     );
     let r = run(&mut e, "m-t2", Dimension::WriteCode, "t3").await;
     assert_eq!(r.status, Status::Blocked, "{:?}", r.reason);
@@ -793,6 +884,9 @@ async fn proposal_with_a_violation_is_blocked_even_when_the_worker_text_claims_m
 
 #[tokio::test]
 async fn proposal_that_hits_the_turn_limit_is_still_checked_before_it_counts_as_aborted() {
+    if !support::require_sandbox() {
+        return;
+    }
     let json = format!(
         "{{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"result\":{}}}",
         serde_json::json!(format!("<<<SIDEKICK-PATCH\n{NEW_TEST}SIDEKICK-PATCH>>>"))
@@ -801,7 +895,7 @@ async fn proposal_that_hits_the_turn_limit_is_still_checked_before_it_counts_as_
         "m-t3",
         true,
         0,
-        &format!("cat <<'JSONEOF'\n{json}\nJSONEOF\n"),
+        &format!("printf '%s\\n' '{}'\n", json.replace('\'', "'\\''")),
     );
     let r = run(&mut e, "m-t3", Dimension::WriteCode, "t4").await;
     assert_eq!(r.status, Status::Blocked);
@@ -830,6 +924,9 @@ async fn claude_error_result_is_a_failure_with_the_cli_message() {
 
 #[tokio::test]
 async fn dispatch_event_never_carries_the_checkout_directory_name() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env("m-t5", true, 40, "printf 'fn b() {}\\n' > src/b.rs\n");
     run(&mut e, "m-t5", Dimension::WriteCode, "r1").await;
     assert_eq!(e.log.events()[0].repo, None);
@@ -844,6 +941,9 @@ async fn dispatch_event_never_carries_the_checkout_directory_name() {
 
 #[tokio::test]
 async fn blocked_events_carry_a_mechanical_lesson_as_conclusion() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut e = env(
         "m-l1",
         true,
@@ -862,6 +962,7 @@ async fn blocked_events_carry_a_mechanical_lesson_as_conclusion() {
         Some("geschützte Pfade im Auftrag nennen; Tests sind unveränderlich")
     );
     let mut e = env("m-l3", true, 0, "printf 'fn b() {}\\n' > src/b.rs\n");
+    unconfined(&mut e);
     run(&mut e, "m-l3", Dimension::WriteCode, "jl3").await;
     assert_eq!(
         e.log.events()[0].conclusion.as_deref(),
@@ -871,6 +972,9 @@ async fn blocked_events_carry_a_mechanical_lesson_as_conclusion() {
 
 #[tokio::test]
 async fn gold_with_an_unanswered_question_is_returned_as_branch_and_not_applied() {
+    if !support::require_sandbox() {
+        return;
+    }
     let e = env(
         "claude-opus-5-5",
         true,
@@ -944,6 +1048,9 @@ async fn an_unanswered_question_warns_even_when_the_step_changed_nothing() {
 
 #[tokio::test]
 async fn a_step_branch_is_one_commit_on_its_base_and_the_answer_is_the_final_text() {
+    if !support::require_sandbox() {
+        return;
+    }
     let e = env("claude-opus-5-5", true, 0, &format!("echo x > one.txt; git add -A; git -c user.name=w -c user.email=w@w commit -q -m own; echo y > two.txt\n{}", reports("claude-opus-5-5-20261001")));
     let mut req = request(&e, Dimension::WriteCode, "squash");
     req.job_id = "squash".into();
@@ -1021,4 +1128,24 @@ fn ids_share_one_rule_and_taken_names_are_found() {
     assert!(name_taken(&e.repo, &work, "other")
         .unwrap()
         .contains("earlier job"));
+}
+
+#[tokio::test]
+async fn without_a_sandbox_a_write_job_runs_as_proposal_and_says_why() {
+    let mut e = env("m-nosb", true, 40, &reports("m-nosb"));
+    e.dispatcher.sandbox = agent_sidekick::sandbox::Sandbox::with_status(
+        agent_sidekick::sandbox::Status::unavailable("bwrap missing"),
+    );
+    let r = run(&mut e, "m-nosb", Dimension::WriteCode, "jn").await;
+    assert!(!r.write_right && r.write_tools_withheld && r.proposal_mode);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.starts_with("keine OS-Sandbox: bwrap missing")
+                && w.ends_with("Job lief ohne Schreibrechte (Vorschlagsmodus).")),
+        "{:?}",
+        r.warnings
+    );
+    let args = std::fs::read_to_string(e.args.clone()).unwrap();
+    assert!(args.lines().any(|l| l == "--disallowedTools"), "{args}");
 }

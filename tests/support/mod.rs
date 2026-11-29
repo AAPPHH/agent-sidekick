@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ pub struct Server {
     next_id: u64,
     /// Responses that arrived while waiting for another request.
     stashed: HashMap<u64, Value>,
+    config_dir: PathBuf,
+    stderr_path: PathBuf,
     _data: tempfile::TempDir,
 }
 
@@ -29,6 +31,8 @@ impl Server {
     /// no inherited token or claude override).
     pub fn start(config_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("data dir");
+        let stderr_path = data.path().join("server-stderr.log");
+        let stderr = std::fs::File::create(&stderr_path).expect("stderr file");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-sidekick"));
         cmd.arg("serve")
             .env("AGENT_SIDEKICK_CONFIG_DIR", config_dir)
@@ -42,7 +46,7 @@ impl Server {
             .env_remove("AGENT_SIDEKICK_CLAUDE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(stderr));
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -64,6 +68,8 @@ impl Server {
             lines,
             next_id: 1,
             stashed: HashMap::new(),
+            config_dir: config_dir.to_path_buf(),
+            stderr_path,
             _data: data,
         }
     }
@@ -93,10 +99,12 @@ impl Server {
         let deadline = Instant::now() + within;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let line = self
-                .lines
-                .recv_timeout(left)
-                .unwrap_or_else(|_| panic!("no response to request {id} within {within:?}"));
+            let line = self.lines.recv_timeout(left).unwrap_or_else(|_| {
+                panic!(
+                    "no response to request {id} within {within:?}\n{}",
+                    self.diagnostics()
+                )
+            });
             let msg: Value = serde_json::from_str(&line)
                 .unwrap_or_else(|e| panic!("non-JSON line on stdout ({e}): {line}"));
             match msg.get("id").and_then(Value::as_u64) {
@@ -110,6 +118,28 @@ impl Server {
                 None => notifications.push(msg),
             }
         }
+    }
+
+    pub fn diagnostics(&self) -> String {
+        let logs = self.config_dir.join("logs");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&logs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        files.push(self.stderr_path.clone());
+        let mut out = String::new();
+        for f in files.iter().rev().take(5) {
+            let text = std::fs::read_to_string(f).unwrap_or_default();
+            let start = text.len().saturating_sub(2500);
+            let start = (start..text.len())
+                .find(|i| text.is_char_boundary(*i))
+                .unwrap_or(text.len());
+            out.push_str(&format!("--- {} ---\n{}\n", f.display(), &text[start..]));
+        }
+        out
     }
 
     pub fn cancel(&mut self, id: u64) {
@@ -216,4 +246,64 @@ pub fn text_of(result: &Value) -> String {
         .filter_map(|c| c["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn sandbox_ready() -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        Command::new(env!("CARGO_BIN_EXE_agent-sidekick"))
+            .arg("sandbox-check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+pub fn require_sandbox() -> bool {
+    if sandbox_ready() {
+        return true;
+    }
+    assert!(
+        std::env::var("AGENT_SIDEKICK_REQUIRE_SANDBOX").as_deref() != Ok("1"),
+        "AGENT_SIDEKICK_REQUIRE_SANDBOX=1 but no OS sandbox is available"
+    );
+    false
+}
+
+/// Writes an executable script `name` with `unix` (sh) or `windows` (cmd) as its body.
+pub fn script(dir: &Path, name: &str, unix: &str, windows: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = windows;
+        let path = dir.join(format!("{name}.sh"));
+        std::fs::write(&path, format!("#!/bin/sh\n{unix}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    #[cfg(windows)]
+    {
+        let _ = unix;
+        let path = dir.join(format!("{name}.cmd"));
+        let body = windows.replace('\n', "\r\n");
+        std::fs::write(&path, format!("@echo off\r\n{body}\r\n")).unwrap();
+        path
+    }
+}
+
+/// `[backends.<name>]` for a command backend running `program`. Unix: the prompt is the
+/// single argument `{prompt}`; Windows (.cmd): the prompt goes via stdin.
+pub fn command_backend(name: &str, program: &Path, default: bool, extra: &str) -> String {
+    let program = program.to_string_lossy();
+    let invocation = if cfg!(windows) && program.ends_with(".cmd") {
+        format!("command = ['{program}']\nprompt_via_stdin = true\n")
+    } else {
+        format!("command = ['{program}', '{{prompt}}']\n")
+    };
+    format!(
+        "[backends.{name}]\ntype = \"command\"\ndescription = \"{name} test backend\"\n\
+         default = {default}\ncost = \"free\"\n{invocation}{extra}\n"
+    )
 }

@@ -27,6 +27,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ```
 
+The CI installs the OS sandbox on every runner (`npm install -g @anthropic-ai/sandbox-runtime@0.0.83`; Linux: `bubblewrap socat ripgrep` and `kernel.apparmor_restrict_unprivileged_userns=0`; macOS: `ripgrep`; Windows: `srt windows-install --skip-profile-grant`), checks it with `agent-sidekick sandbox-check` and sets `AGENT_SIDEKICK_REQUIRE_SANDBOX=1`, so the sandbox tests (`tests/sandbox.rs`) cannot skip silently there. Without a sandbox (this is the case on a machine without bubblewrap/socat/srt) they return early; `tests/sandbox_off.rs` covers the no-sandbox behaviour with `AGENT_SIDEKICK_SRT` pointing at a missing path.
+
 The CI also runs:
 
 - `shellcheck` on `install.sh` and all `scripts/*.sh`

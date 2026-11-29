@@ -132,6 +132,7 @@ pub struct Launch {
     /// Extra lines for the log header (without the leading `# `), e.g. backend name,
     /// prompt delivery, warnings. Redacted with `secrets` as well.
     pub header: Vec<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 /// [`Launch`] for `claude -p`: [`build_args`], prompt via stdin when needed (see
@@ -164,6 +165,7 @@ pub fn claude_launch(
         stdin,
         secrets,
         header,
+        cwd: None,
     }
 }
 
@@ -234,6 +236,7 @@ pub fn build_args(req: &RunRequest, perms: &ClaudePermissions) -> Vec<OsString> 
         "-p".into(),
         "--max-turns".into(),
         req.max_turns.to_string().into(),
+        "--strict-mcp-config".into(),
     ];
     if let Some(model) = req.model.as_deref().filter(|m| !m.trim().is_empty()) {
         args.push("--model".into());
@@ -1242,13 +1245,14 @@ pub async fn run_launch_with(
         stdin: stdin_prompt,
         secrets,
         header: _,
+        cwd: spawn_cwd,
     } = launch;
 
     let mut cmd = Command::new(&program);
     cmd.args(&args)
         .env_clear()
         .envs(env)
-        .current_dir(&req.cwd)
+        .current_dir(spawn_cwd.as_ref().unwrap_or(&req.cwd))
         .stdin(if stdin_prompt.is_some() {
             Stdio::piped()
         } else {
@@ -1430,7 +1434,17 @@ mod tests {
     #[test]
     fn args_minimal() {
         let a = build_args_default(&req(None, None, "hello"));
-        assert_eq!(strs(&a), ["-p", "--max-turns", "7", "--", "hello"]);
+        assert_eq!(
+            strs(&a),
+            [
+                "-p",
+                "--max-turns",
+                "7",
+                "--strict-mcp-config",
+                "--",
+                "hello"
+            ]
+        );
     }
 
     #[test]
@@ -1446,6 +1460,7 @@ mod tests {
                 "-p",
                 "--max-turns",
                 "7",
+                "--strict-mcp-config",
                 "--model",
                 "sonnet",
                 "--allowedTools",
@@ -1460,7 +1475,17 @@ mod tests {
     #[test]
     fn args_empty_tools_and_dash_prompt() {
         let a = build_args_default(&req(None, Some(vec![]), "--help me"));
-        assert_eq!(strs(&a), ["-p", "--max-turns", "7", "--", "--help me"]);
+        assert_eq!(
+            strs(&a),
+            [
+                "-p",
+                "--max-turns",
+                "7",
+                "--strict-mcp-config",
+                "--",
+                "--help me"
+            ]
+        );
         let a = build_args_default(&req(None, Some(vec![" "]), "-x"));
         assert!(!strs(&a).contains(&"--allowedTools"));
         assert_eq!(strs(&a).last(), Some(&"-x"));
@@ -1640,7 +1665,7 @@ mod tests {
         );
         // A .cmd shim gets the prompt via stdin, without `-- <prompt>`.
         assert_eq!(l.stdin.as_deref(), Some("do it"));
-        assert_eq!(strs(&l.args).last(), Some(&"7"));
+        assert_eq!(strs(&l.args).last(), Some(&"--strict-mcp-config"));
         assert!(l
             .header
             .iter()

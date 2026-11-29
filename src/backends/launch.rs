@@ -723,6 +723,7 @@ mod tests {
             models: None,
             env: BTreeMap::new(),
             pass_env: Vec::new(),
+            sandbox_domains: Vec::new(),
             implicit: false,
             kind,
             foreign_secret_env: Vec::new(),
@@ -1934,7 +1935,16 @@ mod tests {
             .collect();
         assert_eq!(
             args,
-            ["-p", "--max-turns", "7", "--model", "sonnet", "--", "do it"]
+            [
+                "-p",
+                "--max-turns",
+                "7",
+                "--strict-mcp-config",
+                "--model",
+                "sonnet",
+                "--",
+                "do it"
+            ]
         );
         assert_eq!(
             get(&l.env, "CLAUDE_CODE_OAUTH_TOKEN"),

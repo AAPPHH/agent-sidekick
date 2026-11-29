@@ -356,22 +356,25 @@ struct HangingSetup {
 impl HangingSetup {
     fn new(config_toml: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        if let Some(cfg) = config_toml {
-            std::fs::write(dir.path().join("config.toml"), cfg).unwrap();
+        for d in ["cfg", "bin", "work"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }
-        let marker = dir.path().join("started.txt");
+        if let Some(cfg) = config_toml {
+            std::fs::write(dir.path().join("cfg/config.toml"), cfg).unwrap();
+        }
+        let marker = dir.path().join("work/started.txt");
         Self { dir, marker }
     }
 
     fn start(&self, extra_env: &[(&str, &str)]) -> Server {
-        let claude = hanging_claude(self.dir.path(), &self.marker);
+        let claude = hanging_claude(&self.dir.path().join("bin"), &self.marker);
         let claude = claude.to_string_lossy().into_owned();
         let mut env = vec![
             ("AGENT_SIDEKICK_CLAUDE", claude.as_str()),
             ("AGENT_SIDEKICK_TOKEN", DUMMY_TOKEN),
         ];
         env.extend_from_slice(extra_env);
-        let mut server = Server::start(self.dir.path(), &env);
+        let mut server = Server::start(&self.dir.path().join("cfg"), &env);
         server.initialize();
         server
     }
@@ -387,7 +390,7 @@ impl HangingSetup {
             "name": "sidekick_run",
             "arguments": {
                 "prompt": "hang",
-                "cwd": self.dir.path().to_string_lossy(),
+                "cwd": self.dir.path().join("work").to_string_lossy(),
                 "timeout_s": timeout_s
             }
         })

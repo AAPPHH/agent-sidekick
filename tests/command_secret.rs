@@ -13,46 +13,16 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use support::{text_of, Server};
+use support::{command_backend, script, text_of, Server};
 
 const SECRET: &str = "kic-secret-value-0123456789";
 const INHERITED: &str = "inherited-openai-value-987654";
 const RUN_WITHIN: Duration = Duration::from_secs(60);
 
-/// Writes an executable script `name` with `unix` (sh) or `windows` (cmd) as its body.
-fn script(dir: &Path, name: &str, unix: &str, windows: &str) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = windows;
-        let path = dir.join(format!("{name}.sh"));
-        std::fs::write(&path, format!("#!/bin/sh\n{unix}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-    #[cfg(windows)]
-    {
-        let _ = unix;
-        let path = dir.join(format!("{name}.cmd"));
-        let body = windows.replace('\n', "\r\n");
-        std::fs::write(&path, format!("@echo off\r\n{body}\r\n")).unwrap();
-        path
-    }
-}
-
-/// `[backends.<name>]` for a command backend running `program` (Windows .cmd: prompt via
-/// stdin).
-fn command_backend(name: &str, program: &Path, default: bool, extra: &str) -> String {
-    let program = program.to_string_lossy();
-    let invocation = if cfg!(windows) && program.ends_with(".cmd") {
-        format!("command = ['{program}']\nprompt_via_stdin = true\n")
-    } else {
-        format!("command = ['{program}', '{{prompt}}']\n")
-    };
-    format!(
-        "[backends.{name}]\ntype = \"command\"\ndescription = \"{name} test backend\"\n\
-         default = {default}\n{invocation}{extra}\n"
-    )
+fn cfg(dir: &tempfile::TempDir) -> PathBuf {
+    let path = dir.path().join("cfg");
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
 /// Prints `ECHO-RAN` and `KEY:[<value of OPENAI_API_KEY>]`.
@@ -134,6 +104,9 @@ fn log_path_of(text: &str) -> PathBuf {
 
 #[test]
 fn command_secret_is_passed_and_never_shown() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let scripts = dir.path().join("scripts");
     let work = dir.path().join("work");
@@ -150,10 +123,10 @@ fn command_secret_is_passed_and_never_shown() {
         command_backend("plain", &echo, false, ""),
     ]
     .concat();
-    std::fs::write(dir.path().join("config.toml"), config).unwrap();
+    std::fs::write(cfg(&dir).join("config.toml"), config).unwrap();
     // The server inherits an OPENAI_API_KEY of its own: the stored secret must replace it
     // for `kic`, and only `kic` may see the stored secret.
-    let mut server = Server::start(dir.path(), &[("OPENAI_API_KEY", INHERITED)]);
+    let mut server = Server::start(&cfg(&dir), &[("OPENAI_API_KEY", INHERITED)]);
     server.initialize();
 
     // Before setup: no secret, a clear error, and no run.
@@ -184,14 +157,14 @@ fn command_secret_is_passed_and_never_shown() {
     );
 
     // Store the secret (file store: the keyring is disabled).
-    let (ok, stdout, stderr) = setup_backend(dir.path(), "kic", SECRET);
+    let (ok, stdout, stderr) = setup_backend(&cfg(&dir), "kic", SECRET);
     assert!(ok, "setup failed:\n{stdout}\n{stderr}");
     assert!(
         stdout.contains("Value for OPENAI_API_KEY of backend `kic` stored in file"),
         "{stdout}"
     );
     assert!(!stdout.contains(SECRET) && !stderr.contains(SECRET));
-    let key_file = dir.path().join("cmd-kic.key");
+    let key_file = cfg(&dir).join("cmd-kic.key");
     assert_eq!(
         std::fs::read_to_string(&key_file).unwrap().trim(),
         SECRET,
@@ -243,7 +216,7 @@ fn command_secret_is_passed_and_never_shown() {
     // No file in the config dir (run logs, server log, config) except the key file itself
     // contains the secret.
     drop(server);
-    for f in files_below(dir.path()) {
+    for f in files_below(&cfg(&dir)) {
         if f == key_file {
             continue;
         }
@@ -261,12 +234,12 @@ fn setup_rejects_token_stdin_for_command_backend_without_secret_env() {
     let dir = tempfile::tempdir().unwrap();
     let echo = echo_script(dir.path());
     std::fs::write(
-        dir.path().join("config.toml"),
+        cfg(&dir).join("config.toml"),
         command_backend("plain", &echo, true, ""),
     )
     .unwrap();
-    let (ok, stdout, stderr) = setup_backend(dir.path(), "plain", SECRET);
+    let (ok, stdout, stderr) = setup_backend(&cfg(&dir), "plain", SECRET);
     assert!(!ok, "{stdout}\n{stderr}");
     assert!(stderr.contains("no secret to store"), "{stderr}");
-    assert!(!dir.path().join("cmd-plain.key").exists());
+    assert!(!cfg(&dir).join("cmd-plain.key").exists());
 }

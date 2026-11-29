@@ -16,6 +16,7 @@ Es ist ein einzelnes Programm für Windows 11 und Linux. Aktuelle Version und Do
   - Codex-CLI (`codex`), angemeldet mit deinem ChatGPT- oder OpenAI-Konto: `npm install -g @openai/codex` (braucht Node.js), dann `codex login`. Ohne Claude Code siehe [Nur mit Codex (ohne Claude Code)](#nur-mit-codex-ohne-claude-code).
 
   Öffne nach der Installation ein neues Terminal. Nutzt du das Terminal in VS Code, starte VS Code komplett neu.
+- Für die [OS-Sandbox](#os-sandbox-für-den-zweiten-agenten) (ohne sie arbeitet der zweite Agent nur lesend): `srt` (npm `@anthropic-ai/sandbox-runtime`) und je nach System `bubblewrap`, `socat`, `ripgrep` bzw. unter Windows eine einmalige Administrator-Installation.
 - Node.js, nur für KI:connect (OpenCode), Gemini und zum Installieren von Codex: Download unter <https://nodejs.org/en/download>, unter Windows auch mit `winget install OpenJS.NodeJS.LTS`.
 - Für KI:connect: ein Konto an einer teilnehmenden Hochschule (Anmeldung über das Single Sign-On deiner Hochschule).
 - Für das Profil „Claude-Zweitkonto“: ein zweites Claude-Abonnement.
@@ -124,7 +125,7 @@ Melde dich im Browser mit dem ChatGPT-Konto an, dessen Abo genutzt werden soll. 
 
 Mit einem OpenAI-API-Schlüssel wählst du im Setup „OpenAI-API-Schlüssel“ und fügst den Schlüssel von <https://platform.openai.com/api-keys> ein. Abgerechnet wird dann pro Token über dein OpenAI-Konto.
 
-Ohne weitere Angabe nimmt Codex sein Standardmodell. Mit ChatGPT-Anmeldung lehnt OpenAI manche Modelle ab („model is not supported when using Codex with a ChatGPT account“). Welche Modelle dein Konto nutzen darf, zeigt `codex debug models` (im Terminal mit gesetztem `CODEX_HOME` des Backends, nach der Anmeldung). Trag sie dann in der `config.toml` beim Backend `codex` als `models = ["..."]` ein; das erste ist der Standard. Getestet (Oktober 2026) mit einem ChatGPT-Konto: `models = ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"]`. Codex arbeitet im Projektordner in seiner Sandbox: Es darf dort Dateien ändern, seine Befehle haben aber kein Netzwerk. Deine Schlüssel stehen nicht in den Umgebungsvariablen dieser Befehle. Lesen darf die Sandbox aber die ganze Festplatte: Codex kann also Dateien mit Zugangsdaten öffnen, etwa die ChatGPT-Anmeldung `auth.json` im Codex-Ordner des Backends oder, wenn kein Schlüsselbund verfügbar ist, die Schlüsseldateien von agent-sidekick (`backend-<name>.key`). Lass Codex deshalb nur in Projekten arbeiten, denen du vertraust.
+Ohne weitere Angabe nimmt Codex sein Standardmodell. Mit ChatGPT-Anmeldung lehnt OpenAI manche Modelle ab („model is not supported when using Codex with a ChatGPT account“). Welche Modelle dein Konto nutzen darf, zeigt `codex debug models` (im Terminal mit gesetztem `CODEX_HOME` des Backends, nach der Anmeldung). Trag sie dann in der `config.toml` beim Backend `codex` als `models = ["..."]` ein; das erste ist der Standard. Getestet (Oktober 2026) mit einem ChatGPT-Konto: `models = ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"]`. Codex läuft in der [OS-Sandbox](#os-sandbox-für-den-zweiten-agenten) von agent-sidekick (Codex' eigene Sandbox ist dann abgeschaltet); ohne diese Sandbox läuft Codex nur lesend. Deine Schlüssel stehen nicht in den Umgebungsvariablen der Befehle von Codex. Die ChatGPT-Anmeldung `auth.json` im Codex-Ordner des Backends kann Codex trotzdem lesen, ebenso Dateien außerhalb deines Home-Ordners, die du nicht mit `deny_read` ausgeschlossen hast. Lass Codex deshalb nur in Projekten arbeiten, denen du vertraust.
 
 ### agent-sidekick in Codex verwenden
 
@@ -246,6 +247,20 @@ Claude Code startet den Server über den absoluten Pfad, der beim Setup eingetra
 
 - **Aktualisieren:** `agent-sidekick update` prüft, ob es eine neue Version gibt, und zeigt den passenden Installationsbefehl an. Führe ihn aus und lade VS Code neu. `agent-sidekick doctor` weist höchstens einmal am Tag auf ein Update hin.
 - **Deinstallieren:** `agent-sidekick uninstall` entfernt die gespeicherten Schlüssel, die ChatGPT-Anmeldung des Codex-Backends und die Anmeldung bei Claude Code und bei Codex. `agent-sidekick uninstall --purge` löscht zusätzlich den Konfigurationsordner. Danach das Programm löschen: unter Windows den Ordner `%LOCALAPPDATA%\Programs\agent-sidekick`, unter Linux die Datei `~/.local/bin/agent-sidekick`.
+
+## OS-Sandbox für den zweiten Agenten
+
+Jeder zweite Agent (Claude, Codex, OpenCode und Command-Backends, bei `sidekick_run`, `sidekick_dispatch` und Workflows) läuft in einer Betriebssystem-Sandbox: [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime) (`srt`). Er darf nur im Projektordner bzw. Worktree schreiben (und nur, wenn der Job Schreibrecht hat), kann deinen Home-Ordner und die Ordner von agent-sidekick nicht lesen und erreicht im Netz nur die Hosts seines Backends.
+
+Dafür installierst du einmal:
+
+- **Linux:** `bubblewrap`, `socat`, `ripgrep`, Node.js und `npm install -g @anthropic-ai/sandbox-runtime@0.0.83` (getestete Version; erlaubt ist `>= 0.0.83, < 0.1.0`). Unter Ubuntu 24.04 brauchst du zusätzlich `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (AppArmor sperrt sonst die User-Namespaces, die bubblewrap braucht; dauerhaft über eine Datei in `/etc/sysctl.d/`). Das lockert einen Schutz für den ganzen Rechner; enger ist ein AppArmor-Profil, das das nur für `bwrap` erlaubt.
+- **macOS:** Node.js, `ripgrep` und `npm install -g @anthropic-ai/sandbox-runtime@0.0.83`.
+- **Windows:** Node.js, `npm install -g @anthropic-ai/sandbox-runtime@0.0.83` und einmalig `srt windows-install --skip-profile-grant` in einer Eingabeaufforderung mit Administratorrechten (so wird es getestet). Ohne `--skip-profile-grant` bekommt das Sandbox-Konto zusätzlich Leserechte auf deinen Benutzerordner, und der ist dann für den Agenten lesbar.
+
+Prüfen: `agent-sidekick doctor` zeigt die Zeile „OS sandbox“, `sidekick_backends` enthält das Feld `sandbox` (`available`, `detail`).
+
+Ohne funktionierende Sandbox startet agent-sidekick nie einen Agenten mit Schreibrechten, und es gibt keinen Schalter dafür: `sidekick_run` entzieht die Schreibwerkzeuge und nennt den Grund in der ersten Zeile der Antwort, `sidekick_dispatch` und Workflows laufen im Vorschlagsmodus mit einer Warnung, Command-Backends werden abgelehnt. Grenzen der Sandbox (der Agent kann seinen eigenen Zugangsschlüssel lesen, Dateien außerhalb deines Home-Ordners sind lesbar, Werkzeuge und Einstellungen unter Home wie `~/.rustup`, `~/.gitconfig` und `~/.ssh` sind für den Agenten nicht da, solange du sie nicht mit `allow_read` freigibst, Command-Backends haben ohne `sandbox_domains` kein Netz, unter Windows laufen alle Jobs als ein Konto `srt-sandbox` und sind untereinander nicht voneinander abgeschirmt, der Zustandsordner eines Backends ist für dessen Jobs gemeinsam beschreibbar, srt ist Beta) und alle Einstellungen (`[sandbox]` in der `config.toml`, `sandbox_domains`) stehen in der [Referenz](docs/REFERENCE.md#sandbox). Beim ersten Einsatz eines echten Agenten kann es nötig sein, mit `sandbox_domains` weitere Hosts freizugeben.
 
 ## Sicherheit beim Gemini-Profil
 
