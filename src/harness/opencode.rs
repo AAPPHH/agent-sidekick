@@ -833,6 +833,7 @@ impl Harness for OpencodeHarness {
             stdin: Some(req.prompt.clone()),
             secrets,
             header,
+            cwd: None,
         })
     }
 

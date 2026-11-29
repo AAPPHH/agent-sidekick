@@ -325,9 +325,9 @@ fn data_commits_carry_the_sidekick_identity_even_without_any_git_identity() {
     std::fs::write(&empty, "").unwrap();
     std::env::set_var("GIT_CONFIG_GLOBAL", &empty);
     std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-    std::env::set_var("GIT_CONFIG_COUNT", "1");
     std::env::set_var("GIT_CONFIG_KEY_0", "user.useConfigOnly");
     std::env::set_var("GIT_CONFIG_VALUE_0", "true");
+    std::env::set_var("GIT_CONFIG_COUNT", "1");
     let s = open(&f);
     let (_, pushed) = s
         .record(input(Outcome::Accepted, Dimension::WriteCode))

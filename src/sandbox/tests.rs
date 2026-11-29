@@ -17,6 +17,7 @@ fn input() -> PolicyInput {
         cwd: p("/home/u/.config/agent-sidekick/data/work/worktrees/j1"),
         exe: Some(p("/home/u/bin/agent-sidekick")),
         job_dir: p("/home/u/.config/agent-sidekick/data/work/sandbox/abc"),
+        designed: vec![p("/home/u/.config/agent-sidekick/data/work/worktrees")],
         ..PolicyInput::default()
     }
 }
@@ -49,7 +50,7 @@ fn val<'a>(env: &'a [(OsString, OsString)], k: &str) -> Option<&'a str> {
 
 #[test]
 fn policy_without_write_right_has_no_writable_cwd() {
-    let pol = Policy::compute(&input());
+    let pol = Policy::compute(&input()).unwrap();
     assert!(!pol.allow_write.contains(&input().cwd));
     assert!(pol.allow_read.contains(&input().cwd));
     assert!(pol.allow_write.contains(&input().job_dir));
@@ -57,7 +58,10 @@ fn policy_without_write_right_has_no_writable_cwd() {
     assert!(pol.deny_read.contains(&p("/run")));
     let mut with = input();
     with.writable = true;
-    assert!(Policy::compute(&with).allow_write.contains(&with.cwd));
+    assert!(Policy::compute(&with)
+        .unwrap()
+        .allow_write
+        .contains(&with.cwd));
 }
 
 #[test]
@@ -65,14 +69,14 @@ fn policy_denies_own_dirs_outside_home_and_sockets_on_linux_only() {
     let mut i = input();
     i.own_dirs = vec![p("/etc/sidekick"), p("/home/u/.config/x")];
     i.socket_hides = vec![p("/tmp/ssh-abc")];
-    let pol = Policy::compute(&i);
+    let pol = Policy::compute(&i).unwrap();
     assert!(pol.deny_read.contains(&p("/etc/sidekick")));
-    assert!(!pol.deny_read.contains(&p("/home/u/.config/x")));
+    assert!(pol.deny_read.contains(&p("/home/u/.config/x")));
     assert!(pol.deny_read.contains(&p("/tmp/ssh-abc")));
     assert!(pol.all_unix_sockets);
     i.os = Os::Mac;
     i.ask_socket = Some(p("/Users/u/ask/s"));
-    let pol = Policy::compute(&i);
+    let pol = Policy::compute(&i).unwrap();
     assert!(!pol.deny_read.contains(&p("/run")));
     assert!(!pol.deny_read.contains(&p("/tmp/ssh-abc")));
     assert!(!pol.all_unix_sockets);
@@ -82,11 +86,7 @@ fn policy_denies_own_dirs_outside_home_and_sockets_on_linux_only() {
 #[test]
 fn policy_state_dirs_path_entries_and_extras() {
     let mut i = input();
-    i.state_dirs = vec![
-        p("/home/u/.claude-sidekick"),
-        p("/home/u/.config"),
-        p("/home/u"),
-    ];
+    i.state_dirs = vec![p("/home/u/.claude-sidekick")];
     i.path_entries = vec![
         p("/usr/bin"),
         p("/home/u"),
@@ -96,11 +96,9 @@ fn policy_state_dirs_path_entries_and_extras() {
     i.extra_allow_read = vec![p("/opt/x")];
     i.extra_deny_read = vec![p("/data/secret")];
     i.ask_dir = Some(p("/home/u/ask/1"));
-    let pol = Policy::compute(&i);
+    let pol = Policy::compute(&i).unwrap();
     assert!(pol.allow_write.contains(&p("/home/u/.claude-sidekick")));
     assert!(pol.allow_write.contains(&p("/home/u/ask/1")));
-    assert!(!pol.allow_write.contains(&p("/home/u/.config")));
-    assert!(!pol.allow_write.contains(&p("/home/u")));
     assert!(pol.allow_read.contains(&p("/home/u/.nvm/bin")));
     assert!(!pol.allow_read.contains(&p("/usr/bin")));
     assert!(!pol.allow_read.contains(&p("/home/u/.config")));
@@ -155,17 +153,19 @@ fn program_dirs_follow_symlinks_and_node_modules() {
 }
 
 #[test]
-fn linked_worktree_common_dir() {
+fn git_paths_walk_up_to_the_dot_git_entry() {
     let dir = tempfile::tempdir().unwrap();
     let wt = dir.path().join("wt");
-    std::fs::create_dir(&wt).unwrap();
+    let sub = wt.join("a/b");
+    std::fs::create_dir_all(&sub).unwrap();
     let admin = dir.path().join("repo/.git/worktrees/j1");
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-    assert_eq!(linked_git_common(&wt), Some(dir.path().join("repo/.git")));
-    assert_eq!(linked_git_common(dir.path()), None);
+    let want = vec![wt.join(".git"), dir.path().join("repo/.git")];
+    assert_eq!(git_paths(&wt), want);
+    assert_eq!(git_paths(&sub), want);
     std::fs::remove_file(wt.join(".git")).unwrap();
     std::fs::create_dir(wt.join(".git")).unwrap();
-    assert_eq!(linked_git_common(&wt), None);
+    assert_eq!(git_paths(&sub), vec![wt.join(".git")]);
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn settings_json_shape_per_os() {
     i.domains = vec!["a.example".into()];
     i.ask_socket = Some(p("/s"));
     i.loopback = true;
-    let linux = Policy::compute(&i).settings_json();
+    let linux = Policy::compute(&i).unwrap().settings_json();
     assert_eq!(linux["network"]["allowedDomains"], json!(["a.example"]));
     assert_eq!(linux["network"]["allowAllUnixSockets"], json!(true));
     assert!(linux["network"].get("allowUnixSockets").is_none());
@@ -237,11 +237,11 @@ fn settings_json_shape_per_os() {
     assert_eq!(linux["filesystem"]["denyWrite"], json!([]));
     assert!(linux["filesystem"]["allowRead"].is_array());
     i.os = Os::Mac;
-    let mac = Policy::compute(&i).settings_json();
+    let mac = Policy::compute(&i).unwrap().settings_json();
     assert_eq!(mac["network"]["allowUnixSockets"], json!(["/s"]));
     assert!(mac["network"].get("allowAllUnixSockets").is_none());
     i.os = Os::Windows;
-    let win = Policy::compute(&i).settings_json();
+    let win = Policy::compute(&i).unwrap().settings_json();
     assert_eq!(win["network"]["allowLocalBinding"], json!(true));
     assert!(win["network"].get("allowAllUnixSockets").is_none());
     assert!(win["network"].get("allowUnixSockets").is_none());
@@ -251,32 +251,36 @@ fn settings_json_shape_per_os() {
 fn quoting_unix_and_windows() {
     assert_eq!(sh_quote("a'b c"), "'a'\\''b c'");
     assert_eq!(
-        command_line(Path::new("/opt/it's/ask"), "/d/s p/spec.json", Os::Linux).unwrap(),
+        command_line(Path::new("/opt/it's/ask"), &["/d/s p/spec.json"], Os::Linux).unwrap(),
         "'/opt/it'\\''s/ask' sandbox-launch '/d/s p/spec.json'"
     );
     assert_eq!(
         command_line(
             Path::new("agent-sidekick.exe"),
-            "D:\\d d\\spec.json",
+            &["--probe", "D:\\d d\\c"],
             Os::Windows
         )
         .unwrap(),
-        "agent-sidekick.exe sandbox-launch \"D:\\d d\\spec.json\""
+        "agent-sidekick.exe sandbox-launch \"--probe\" \"D:\\d d\\c\""
     );
     for bad in ["\"", "%", "^", "&", "!", "<", ">", "|"] {
         let arg = format!("D:\\a{bad}b\\spec.json");
         assert!(
-            command_line(Path::new("x.exe"), &arg, Os::Windows).is_err(),
-            "{bad}"
-        );
-        let exe = format!("a{bad}b.exe");
-        assert!(
-            command_line(Path::new(&exe), "D:\\s", Os::Windows).is_err(),
+            command_line(Path::new("x.exe"), &[&arg], Os::Windows).is_err(),
             "{bad}"
         );
     }
-    assert!(command_line(Path::new("a b.exe"), "D:\\s", Os::Windows).is_err());
-    assert!(command_line(Path::new("a&b"), "/s&x", Os::Linux).is_ok());
+    for bad in [
+        "\"", "%", "^", "&", "!", "<", ">", "|", ",", ";", "=", "(", ")",
+    ] {
+        let exe = format!("a{bad}b.exe");
+        assert!(
+            command_line(Path::new(&exe), &["D:\\s"], Os::Windows).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(command_line(Path::new("a b.exe"), &["D:\\s"], Os::Windows).is_err());
+    assert!(command_line(Path::new("a&b"), &["/s&x"], Os::Linux).is_ok());
 }
 
 #[test]
@@ -563,6 +567,7 @@ fn sample_launch(program: &Path, args: &[&str]) -> Launch {
             "backend: g (codex)".into(),
             "sandbox: workspace-write".into(),
         ],
+        cwd: None,
     }
 }
 
@@ -670,4 +675,336 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
         .as_array()
         .unwrap()
         .contains(&json!(cwd.to_string_lossy())));
+}
+
+#[test]
+fn settings_json_has_every_key_srt_requires() {
+    let settings = Policy::compute(&input()).unwrap().settings_json();
+    for (outer, inner) in [
+        ("network", "allowedDomains"),
+        ("network", "deniedDomains"),
+        ("filesystem", "denyRead"),
+        ("filesystem", "allowWrite"),
+        ("filesystem", "denyWrite"),
+    ] {
+        assert!(settings[outer][inner].is_array(), "{outer}.{inner}");
+    }
+    assert_eq!(settings["network"]["deniedDomains"], json!([]));
+}
+
+#[test]
+fn policy_refuses_paths_that_reopen_secrets() {
+    let refused = |edit: &dyn Fn(&mut PolicyInput)| {
+        let mut i = input();
+        edit(&mut i);
+        Policy::compute(&i).unwrap_err()
+    };
+    assert!(refused(&|i| i.cwd = p("/home/u")).contains("home directory"));
+    assert!(refused(&|i| i.cwd = p("/home")).contains("home directory"));
+    assert!(refused(&|i| i.cwd = p("/home/u/.config")).contains("config or data"));
+    assert!(
+        refused(&|i| i.cwd = p("/home/u/.config/agent-sidekick/data")).contains("config or data")
+    );
+    assert!(
+        refused(&|i| i.cwd = p("/home/u/.config/agent-sidekick/data/secret-dir"))
+            .contains("inside the sidekick")
+    );
+    assert!(
+        refused(&|i| i.program_dirs = vec![p("/home/u/.config/agent-sidekick")])
+            .contains("config or data")
+    );
+    assert!(refused(&|i| i.git_paths = vec![p("/home/u")]).contains("home directory"));
+    assert!(refused(&|i| i.extra_allow_read = vec![p("/")]).contains("home directory"));
+    assert!(refused(&|i| i.state_dirs = vec![p("/home/u/.config")]).contains("config or data"));
+    assert!(refused(&|i| i.state_dirs = vec![p("/home/u")]).contains("home directory"));
+    let mut ok = input();
+    ok.state_dirs = vec![p("/home/u/.config/agent-sidekick/claude")];
+    ok.ask_dir = Some(p("/home/u/.config/agent-sidekick/data/work/ask/j"));
+    ok.path_entries = vec![p("/home/u/.config"), p("/home/u"), p("/home/u/.nvm/bin")];
+    let pol = Policy::compute(&ok).unwrap();
+    assert!(pol.allow_read.contains(&p("/home/u/.nvm/bin")));
+    assert!(!pol.allow_read.contains(&p("/home/u/.config")));
+    assert!(!pol.allow_read.contains(&p("/home/u")));
+    assert!(pol.allow_read.contains(&ok.cwd));
+    let mut windows = input();
+    windows.os = Os::Windows;
+    windows.home = Some(p("C:/Users/U"));
+    windows.own_dirs = vec![p("c:/users/u/appdata/agent-sidekick")];
+    windows.cwd = p("C:/USERS/u/AppData");
+    assert!(Policy::compute(&windows).is_err());
+}
+
+#[test]
+fn own_dirs_are_denied_even_inside_home() {
+    let pol = Policy::compute(&input()).unwrap();
+    assert!(pol.deny_read.contains(&p("/home/u/.config/agent-sidekick")));
+    assert!(pol
+        .deny_read
+        .contains(&p("/home/u/.config/agent-sidekick/data")));
+}
+
+#[test]
+fn socket_hides_never_cover_the_job_paths() {
+    let mut i = input();
+    i.cwd = p("/tmp/work/repo");
+    i.ask_dir = Some(p("/tmp/sk-abc"));
+    i.job_dir = p("/tmp/sb/j");
+    i.socket_hides = vec![
+        p("/tmp/work"),
+        p("/tmp/work/repo"),
+        p("/tmp/sk-abc"),
+        p("/tmp/sb"),
+        p("/tmp/ssh-x"),
+        p("/tmp/work2"),
+    ];
+    let pol = Policy::compute(&i).unwrap();
+    assert!(pol.deny_read.contains(&p("/tmp/ssh-x")));
+    assert!(pol.deny_read.contains(&p("/tmp/work2")));
+    for hidden in ["/tmp/work", "/tmp/work/repo", "/tmp/sk-abc", "/tmp/sb"] {
+        assert!(!pol.deny_read.contains(&p(hidden)), "{hidden}");
+    }
+}
+
+#[test]
+fn domain_validation_mirrors_srt() {
+    for ok in [
+        "example.com",
+        "*.example.com",
+        "*.a.example.com:8443",
+        "localhost",
+        "localhost:8080",
+        "127.0.0.1:9000",
+        "[::1]",
+        "[::1]:443",
+        "[2001:db8::1]:1",
+        "a.b:65535",
+    ] {
+        assert!(check_domain(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "",
+        "*",
+        "*.com",
+        "*.",
+        "foo",
+        "http://a.b",
+        "a.b/c",
+        "a.b:0",
+        "a.b:65536",
+        "a.b:080",
+        "a.b:x",
+        "::1",
+        "::1:443",
+        "[::1",
+        "[::1]junk",
+        ".a.b",
+        "a.b.",
+        "a*.b.c",
+        "a.b:443.evil.com",
+    ] {
+        assert!(check_domain(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn every_entry_we_generate_is_a_valid_domain() {
+    for url in [
+        "http://127.0.0.1:9000/v1",
+        "http://localhost:11434",
+        "https://[::1]:8443",
+        "https://llm.example.org",
+        "http://10.1.2.3",
+    ] {
+        for entry in base_url_entries(url) {
+            assert!(check_domain(&entry).is_ok(), "{url}: {entry}");
+        }
+    }
+    for ip in ["127.0.0.1", "10.0.0.5", "::1", "fd00::1"] {
+        let entry = literal_entry(&ip.parse().unwrap(), 8080);
+        assert!(check_domain(&entry).is_ok(), "{entry}");
+    }
+    assert!(check_domain("intranet").is_err());
+    for d in ANTHROPIC_DOMAINS
+        .iter()
+        .chain(&CHATGPT_DOMAINS)
+        .chain(&OPENROUTER_DOMAINS)
+    {
+        assert!(check_domain(d).is_ok(), "{d}");
+    }
+}
+
+#[test]
+fn a_dotless_base_url_host_fails_the_wrap_with_a_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = backend(
+        "harness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = \"http://intranet:8080/v1\"\nmodel = \"m\"\n",
+    );
+    let job = JobSpec {
+        cwd: dir.path(),
+        writable: false,
+        backend: Some(&b),
+        ask: None,
+        root: dir.path(),
+    };
+    let err = fake_info()
+        .wrap(
+            sample_launch(Path::new("/bin/echo"), &[]),
+            &job,
+            &SandboxConfig::default(),
+        )
+        .unwrap_err();
+    assert!(err.contains("fully qualified"), "{err}");
+}
+
+#[test]
+fn windows_loopback_retry_matches_the_raw_stderr() {
+    let long = format!("{} allowLocalBinding is required", "x".repeat(2000));
+    assert!(wants_loopback(Os::Windows, &long));
+    assert!(!excerpt(&long).contains("allowLocalBinding"));
+    assert!(!wants_loopback(Os::Linux, &long));
+    assert!(!wants_loopback(Os::Windows, "other failure"));
+}
+
+#[test]
+fn hostnames_resolving_to_local_addresses_get_literal_entries() {
+    let b = backend(
+        "harness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = \"http://llm.internal.example:8080/v1\"\nmodel = \"m\"\n",
+    );
+    let local = |_: &str, _: u16| {
+        vec![
+            "127.0.0.1".parse().unwrap(),
+            "10.1.2.3".parse().unwrap(),
+            "93.184.216.34".parse().unwrap(),
+            "::1".parse().unwrap(),
+            "::ffff:127.0.0.1".parse().unwrap(),
+        ]
+    };
+    let found = resolved_specials(&b, &local);
+    let entries: Vec<String> = found
+        .iter()
+        .map(|(ip, port)| literal_entry(ip, *port))
+        .collect();
+    assert_eq!(entries, ["127.0.0.1:8080", "10.1.2.3:8080", "[::1]:8080"]);
+    assert!(resolved_specials(&b, &|_, _| vec!["93.184.216.34".parse().unwrap()]).is_empty());
+    let literal = backend(
+        "harness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n",
+    );
+    assert!(resolved_specials(&literal, &local).is_empty());
+    let hosts: Vec<String> = found.iter().map(|(ip, _)| ip.to_string()).collect();
+    let v = "localhost,127.0.0.1,::1,169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+    assert_eq!(strip_no_proxy(v, &hosts), "169.254.0.0/16");
+    assert_eq!(
+        strip_no_proxy(v, &["169.254.1.1".into()]),
+        "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    );
+}
+
+#[test]
+fn read_only_backends_stay_read_only() {
+    let ro = backend("harness = \"codex\"\nauth = \"api-key\"\nread_only = true\n");
+    let rw = backend("harness = \"codex\"\nauth = \"api-key\"\n");
+    assert!(!job_writable(true, &ro));
+    assert!(job_writable(true, &rw));
+    assert!(!job_writable(false, &rw));
+}
+
+#[test]
+fn stale_entries_are_swept() {
+    let hour = Duration::from_secs(3600);
+    assert!(!is_stale(None, hour));
+    assert!(is_stale(None, Duration::from_secs(90_000)));
+    assert!(is_stale(Some(Duration::from_secs(601)), hour));
+    assert!(!is_stale(Some(Duration::from_secs(5)), hour));
+    let work = tempfile::tempdir().unwrap();
+    let base = work.path().join("sandbox");
+    let old = |path: &Path, secs: u64| {
+        let f = std::fs::File::open(path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    };
+    let stale = base.join("stale");
+    let live = base.join("live");
+    let unlaunched = base.join("unlaunched");
+    for d in [&stale, &live, &unlaunched] {
+        std::fs::create_dir_all(d.join("tmp")).unwrap();
+    }
+    std::fs::write(unlaunched.join("spec.json"), "{}").unwrap();
+    std::fs::write(live.join("spec.json"), "{}").unwrap();
+    old(&unlaunched.join("spec.json"), 3600);
+    old(&stale, 90_000);
+    assert_eq!(sweep_stale(work.path()), 2);
+    assert!(!stale.exists() && !unlaunched.exists() && live.exists());
+    assert_eq!(sweep_stale(&work.path().join("nothing")), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn job_directories_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("wt");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let job = JobSpec {
+        cwd: &cwd,
+        writable: false,
+        backend: None,
+        ask: None,
+        root: dir.path(),
+    };
+    let (wrapped, _guard) = fake_info()
+        .wrap(
+            sample_launch(Path::new("/bin/echo"), &[]),
+            &job,
+            &SandboxConfig::default(),
+        )
+        .unwrap();
+    let line = wrapped.args[4].to_string_lossy().into_owned();
+    let spec = line
+        .rsplit_once(" '")
+        .map(|(_, s)| PathBuf::from(s.trim_end_matches('\'')))
+        .unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir.path().join("sandbox")), 0o700);
+    assert_eq!(mode(spec.parent().unwrap()), 0o700);
+    assert_eq!(mode(&spec.parent().unwrap().join("tmp")), 0o700);
+    assert_eq!(mode(&spec), 0o600);
+}
+
+#[test]
+fn wrap_refuses_a_cwd_that_reopens_the_home_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::paths::home_dir().unwrap();
+    let job = JobSpec {
+        cwd: &home,
+        writable: false,
+        backend: None,
+        ask: None,
+        root: dir.path(),
+    };
+    let err = fake_info()
+        .wrap(
+            sample_launch(Path::new("/bin/echo"), &[]),
+            &job,
+            &SandboxConfig::default(),
+        )
+        .unwrap_err();
+    assert!(err.contains("home directory"), "{err}");
+}
+
+#[test]
+fn probe_launcher_demands_that_the_canary_is_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let canary = dir.path().join("canary");
+    std::fs::write(&canary, "x").unwrap();
+    assert_eq!(
+        format!("{:?}", probe_launcher(Some(&canary)).unwrap()),
+        format!("{:?}", ExitCode::FAILURE)
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            probe_launcher(Some(&dir.path().join("hidden"))).unwrap()
+        ),
+        format!("{:?}", ExitCode::SUCCESS)
+    );
 }

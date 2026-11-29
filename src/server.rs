@@ -2791,6 +2791,15 @@ pub async fn serve() -> anyhow::Result<()> {
     );
     let pull_snap = snap.clone();
     drop(snap);
+    if let Ok(data) = crate::paths::data_dir() {
+        let work = data.join("work");
+        tokio::task::spawn_blocking(move || {
+            let n = sandbox::sweep_stale(&work);
+            if n > 0 {
+                tracing::info!("removed {n} stale sandbox job entries");
+            }
+        });
+    }
     tokio::spawn(async move {
         let wanted = pull_snap.config.data_name.is_some()
             || crate::paths::data_dir().is_ok_and(|d| DataStore::checkout_exists(&d));

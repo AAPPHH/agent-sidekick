@@ -1197,7 +1197,7 @@ impl Dispatcher {
                     l,
                     &sandbox::JobSpec {
                         cwd: &wt.path,
-                        writable: write_right,
+                        writable: sandbox::job_writable(write_right, backend),
                         backend: Some(backend),
                         ask: extras.ask.as_ref(),
                         root: &self.work_dir,

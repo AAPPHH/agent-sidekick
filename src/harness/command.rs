@@ -196,6 +196,7 @@ impl Harness for CommandHarness {
             stdin,
             secrets,
             header,
+            cwd: None,
         })
     }
 

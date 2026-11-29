@@ -607,6 +607,7 @@ impl Harness for CodexHarness {
             stdin: Some(req.prompt.clone()),
             secrets,
             header,
+            cwd: None,
         })
     }
 
