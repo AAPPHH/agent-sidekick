@@ -282,7 +282,6 @@ mod transport {
     pub type Stream = NamedPipeServer;
 
     const CLIENT_MASK: &str = "0x100083";
-    const SANDBOX_ACCOUNT: &str = "srt-sandbox";
     const BUSY_RETRIES: u32 = 100;
 
     struct Descriptor(*mut c_void);
@@ -290,61 +289,8 @@ mod transport {
     unsafe impl Send for Descriptor {}
     unsafe impl Sync for Descriptor {}
 
-    fn sandbox_sid() -> Option<String> {
-        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-        use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
-        let name: Vec<u16> = SANDBOX_ACCOUNT
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut sid_len = 0u32;
-        let mut domain_len = 0u32;
-        let mut kind: SID_NAME_USE = 0;
-        unsafe {
-            LookupAccountNameW(
-                std::ptr::null(),
-                name.as_ptr(),
-                std::ptr::null_mut(),
-                &mut sid_len,
-                std::ptr::null_mut(),
-                &mut domain_len,
-                &mut kind,
-            );
-        }
-        if sid_len == 0 {
-            return None;
-        }
-        let mut sid = vec![0u8; sid_len as usize];
-        let mut domain = vec![0u16; domain_len as usize + 1];
-        let ok = unsafe {
-            LookupAccountNameW(
-                std::ptr::null(),
-                name.as_ptr(),
-                sid.as_mut_ptr().cast(),
-                &mut sid_len,
-                domain.as_mut_ptr(),
-                &mut domain_len,
-                &mut kind,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        let mut text: *mut u16 = std::ptr::null_mut();
-        if unsafe { ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &mut text) } == 0
-            || text.is_null()
-        {
-            return None;
-        }
-        let len = (0..).take_while(|i| unsafe { *text.add(*i) } != 0).count();
-        let out = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
-        unsafe { LocalFree(text.cast()) };
-        Some(out)
-    }
-
     fn pipe_sddl() -> String {
-        let client = sandbox_sid().unwrap_or_else(|| "WD".to_owned());
-        format!("D:(A;;GA;;;OW)(A;;{CLIENT_MASK};;;{client})")
+        format!("D:(A;;GA;;;OW)(A;;{CLIENT_MASK};;;WD)")
     }
 
     impl Descriptor {
