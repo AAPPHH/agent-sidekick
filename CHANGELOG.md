@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- OS sandbox (Linux): an `allow_read` entry, program directory or PATH entry that lies above the writable working directory is split into its other entries instead of being mounted read-only over the working directory.
 - No sandbox, no write rights, never silent: `sidekick_run` withholds the write tools and starts its reply with a line naming the reason; `sidekick_dispatch` and workflow steps run in proposal mode and carry the reason in `warnings`; command backends are refused (they cannot withhold writes). There is no switch to run a worker with write rights without the sandbox.
 - Codex: under the outer sandbox the codex harness runs with `--sandbox danger-full-access` and without `-c windows.sandbox=...` (a second sandbox cannot nest); read-only is enforced by the outer policy. `windows_sandbox` therefore only matters when no outer sandbox is used, which now means read-only runs only.
 - Ask channel on Windows: a named pipe (`\\.\pipe\agent-sidekick-ask-<16 hex>`, owner full access, Everyone data read/write only) replaces the loopback TCP port, which the sandbox blocks. Unix keeps the Unix socket.
