@@ -61,8 +61,8 @@ fn hang_script(dir: &Path) -> PathBuf {
 
 /// A temp config dir with `config.toml` and a server started on it.
 fn start(config: &str, dir: &tempfile::TempDir) -> Server {
-    std::fs::write(cfg(&dir).join("config.toml"), config).unwrap();
-    let mut server = Server::start(&cfg(&dir), &[]);
+    std::fs::write(cfg(dir).join("config.toml"), config).unwrap();
+    let mut server = Server::start(&cfg(dir), &[]);
     server.initialize();
     server
 }
@@ -405,8 +405,8 @@ fn slow_fixture(dir: &tempfile::TempDir) -> Server {
         command_backend("slow", &slow, false, "max_concurrent = 1\n"),
     ]
     .concat();
-    std::fs::write(cfg(&dir).join("config.toml"), config).unwrap();
-    let mut server = Server::start(&cfg(&dir), &[("AGENT_SIDEKICK_PROGRESS_INTERVAL_S", "1")]);
+    std::fs::write(cfg(dir).join("config.toml"), config).unwrap();
+    let mut server = Server::start(&cfg(dir), &[("AGENT_SIDEKICK_PROGRESS_INTERVAL_S", "1")]);
     server.initialize();
     server
 }
