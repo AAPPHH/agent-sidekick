@@ -270,9 +270,7 @@ mod transport {
 mod transport {
     use super::*;
     use std::ffi::c_void;
-    use tokio::net::windows::named_pipe::{
-        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
-    };
+    use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::{LocalFree, ERROR_PIPE_BUSY};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -282,6 +280,7 @@ mod transport {
     pub type Stream = NamedPipeServer;
 
     const CLIENT_MASK: &str = "0x100083";
+    const CLIENT_ACCESS: u32 = 0x0010_0083;
     const BUSY_RETRIES: u32 = 100;
 
     struct Descriptor(*mut c_void);
@@ -387,11 +386,22 @@ mod transport {
         Ok((listener, format!("{name}|{}", job_dir.display()), token))
     }
 
+    fn open_client(name: &str) -> std::io::Result<NamedPipeClient> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::IntoRawHandle;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(CLIENT_ACCESS)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(name)?;
+        unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+    }
+
     pub async fn connect(endpoint: &str) -> std::io::Result<NamedPipeClient> {
         let name = endpoint.split_once('|').map_or(endpoint, |e| e.0);
         let mut tries = 0;
         loop {
-            match ClientOptions::new().open(name) {
+            match open_client(name) {
                 Err(e)
                     if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && tries < BUSY_RETRIES =>
                 {
