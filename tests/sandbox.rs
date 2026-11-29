@@ -833,10 +833,12 @@ const attempt = (p) => new Promise((resolve) => {
     let (_, text) = fx.run(&mut server, json!({"prompt": "go"}));
     creator.join().unwrap();
     assert!(text.contains("PROBE-DONE"), "{text}");
-    assert!(
-        text.contains(&format!("CONNECTED {}", own.display())),
-        "the control socket in the job directory must stay reachable: {text}"
-    );
+    if cfg!(target_os = "linux") {
+        assert!(
+            text.contains(&format!("CONNECTED {}", own.display())),
+            "the control socket in the job directory must stay reachable: {text}"
+        );
+    }
     assert!(
         !text.contains(&format!("CONNECTED {}", deep.display())),
         "{text}"

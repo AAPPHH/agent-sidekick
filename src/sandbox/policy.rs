@@ -148,7 +148,7 @@ pub(crate) fn dedup<T: PartialEq>(list: Vec<T>) -> Vec<T> {
 }
 
 pub fn fold_lexical(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
+    if !path.has_root() {
         return None;
     }
     let mut out = PathBuf::new();
