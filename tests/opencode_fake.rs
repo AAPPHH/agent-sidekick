@@ -92,10 +92,10 @@ fn fake_opencode(dir: &Path) -> PathBuf {
          for /f \"tokens=1 delims==\" %%k in ('set') do >>\"%out%\\env-names.txt\" echo %%k\n\
          findstr \"^\" > \"%out%\\stdin.txt\"\n\
          >\"%out%\\cwd.txt\" cd\n\
-         copy /y \"%XDG_CONFIG_HOME%\\opencode\\opencode.json\" \"%out%\\opencode.json\" >nul\n\
+         copy /y \"%XDG_CONFIG_HOME%\\opencode\\opencode.json\" \"%out%\\opencode.json\" >nul || echo COPYFAIL\n\
          {iso}\
          if defined AGENT_SIDEKICK_PROVIDER_KEY >\"%out%\\key-present.txt\" echo yes\n\
-         for %%d in (\"%HOME%\" \"%XDG_DATA_HOME%\" \"%XDG_STATE_HOME%\" \"%XDG_CACHE_HOME%\" \"%npm_config_cache%\") do type nul > \"%%~d\\written-by-fake-opencode\"\n\
+         for %%d in (\"%HOME%\" \"%XDG_DATA_HOME%\" \"%XDG_STATE_HOME%\" \"%XDG_CACHE_HOME%\" \"%npm_config_cache%\") do type nul > \"%%~d\\written-by-fake-opencode\" || echo WRITEFAIL %%~d\n\
          type \"%FAKE_OC_CANNED%\"\n\
          if defined FAKE_OC_EXIT exit /b %FAKE_OC_EXIT%\n\
          exit /b 0\n"
