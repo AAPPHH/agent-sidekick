@@ -475,7 +475,7 @@ async fn module_scope_bounds_paths() {
 }
 
 #[tokio::test]
-async fn gold_applies_cleanly_because_the_worker_cannot_touch_the_repository() {
+async fn gold_apply_conflict_keeps_branch_and_patch() {
     if !support::require_sandbox() {
         return;
     }
@@ -483,17 +483,27 @@ async fn gold_applies_cleanly_because_the_worker_cannot_touch_the_repository() {
         "claude-opus-5-5",
         true,
         0,
-        &format!("printf 'fn a() {{ new }}\\n' > src/lib.rs\nprintf 'fn a() {{ other }}\\n' > ../../../repo/src/lib.rs\n{}", reports("claude-opus-5-5")),
+        &format!(
+            "printf 'fn a() {{ new }}\\n' > src/lib.rs\nsleep 2\n{}",
+            reports("claude-opus-5-5")
+        ),
     );
-    let r = run(&mut e, "claude-opus-5-5", Dimension::WriteCode, "j14").await;
+    let lib = e.repo.join("src/lib.rs");
+    let req = request(&e, Dimension::WriteCode, "j14");
+    let b = backend("claude-opus-5-5");
+    let (r, _) = tokio::join!(
+        async { e.dispatcher.dispatch(&b, &req, &mut e.log).await.unwrap() },
+        async {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            std::fs::write(&lib, "fn a() { other }\n").unwrap();
+        }
+    );
     assert_eq!(r.status, Status::Completed);
-    assert_eq!(
-        std::fs::read_to_string(e.repo.join("src/lib.rs")).unwrap(),
-        "fn a() { new }\n",
-        "the sandbox must keep the worker away from the repository outside its worktree"
-    );
-    assert!(r.applied);
-    assert!(r.warnings.iter().all(|w| !w.contains("gold apply failed")));
+    assert!(!r.applied);
+    assert_eq!(r.branch.as_deref(), Some("sidekick/j14"));
+    assert!(r.patch_path.as_ref().unwrap().exists());
+    assert!(r.warnings.iter().any(|w| w.contains("gold apply failed")));
+    assert!(branches(&e.repo).contains("sidekick/j14"));
 }
 
 #[tokio::test]

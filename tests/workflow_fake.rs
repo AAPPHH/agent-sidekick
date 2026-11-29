@@ -165,6 +165,18 @@ struct Fx {
 }
 
 fn fixture() -> Fx {
+    fixture_with(false)
+}
+
+fn modes() -> Vec<bool> {
+    let mut m = vec![true];
+    if support::require_sandbox() {
+        m.push(false);
+    }
+    m
+}
+
+fn fixture_with(unconfined: bool) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("cfg");
     let checkout = dir.path().join("data/checkout");
@@ -237,15 +249,16 @@ fn fixture() -> Fx {
     let data = dir.path().join("data");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let mut server = Server::start(
-        &cfg,
-        &[
-            ("AGENT_SIDEKICK_DATA_DIR", data.to_str().unwrap()),
-            ("CLAUDE_CONFIG_DIR", caller.to_str().unwrap()),
-            ("HOME", home.to_str().unwrap()),
-            ("USERPROFILE", home.to_str().unwrap()),
-        ],
-    );
+    let mut env = vec![
+        ("AGENT_SIDEKICK_DATA_DIR", data.to_str().unwrap()),
+        ("CLAUDE_CONFIG_DIR", caller.to_str().unwrap()),
+        ("HOME", home.to_str().unwrap()),
+        ("USERPROFILE", home.to_str().unwrap()),
+    ];
+    if unconfined {
+        env.push(("AGENT_SIDEKICK_SRT", "/nonexistent/agent-sidekick-test/srt"));
+    }
+    let mut server = Server::start(&cfg, &env);
     server.initialize();
     Fx {
         _dir: dir,
@@ -792,14 +805,19 @@ fn a_worker_that_moves_its_branch_or_switches_head_cannot_smuggle_an_unchecked_c
 
 #[test]
 fn git_hooks_and_config_are_restored_but_foreign_refs_are_only_reported() {
-    for (marker, probe) in [
-        ("GOLD-HOOK", "hooks"),
-        ("GOLD-CONFIG", "config"),
-        ("GOLD-REF", "ref"),
-    ] {
-        let mut fx = fixture();
+    for (marker, probe, unconfined) in modes().into_iter().flat_map(|u| {
+        [
+            ("GOLD-HOOK", "hooks", u),
+            ("GOLD-CONFIG", "config", u),
+            ("GOLD-REF", "ref", u),
+        ]
+    }) {
+        let mut fx = fixture_with(unconfined);
         let (_res, text) = run(&mut fx, vec![gold("code", marker, "write-code", &[])]);
         let detected = text.contains("Blocked") && text.contains("Ausbruchsversuch");
+        if unconfined {
+            assert!(detected, "{marker}: {text}");
+        }
         assert!(!fx.repo.join("docs.txt").exists());
         match probe {
             "hooks" => assert!(!fx.repo.join(".git/hooks/pre-commit").exists()),
@@ -826,22 +844,30 @@ fn git_hooks_and_config_are_restored_but_foreign_refs_are_only_reported() {
 
 #[test]
 fn a_worker_touching_the_sidekicks_own_files_blocks_the_step_and_they_are_restored() {
-    let mut fx = fixture();
-    let hello = run(&mut fx, vec![step("s", "STEP-SEARCH", "search", &[])]).1;
-    assert!(hello.contains("workflow"), "{hello}");
-    let id = find(&fx._dir.path().join("data"), "machine_id").expect("machine_id");
-    let before = std::fs::read_to_string(&id).unwrap();
-    let (_res, text) = run(
-        &mut fx,
-        vec![gold(
-            "code",
-            &format!("GOLD-OWN {}", id.display()),
-            "write-code",
-            &[],
-        )],
-    );
-    assert_eq!(std::fs::read_to_string(&id).unwrap(), before, "{text}");
-    assert!(!fx.repo.join("docs.txt").exists());
+    for unconfined in modes() {
+        let mut fx = fixture_with(unconfined);
+        let hello = run(&mut fx, vec![step("s", "STEP-SEARCH", "search", &[])]).1;
+        assert!(hello.contains("workflow"), "{hello}");
+        let id = find(&fx._dir.path().join("data"), "machine_id").expect("machine_id");
+        let before = std::fs::read_to_string(&id).unwrap();
+        let (_res, text) = run(
+            &mut fx,
+            vec![gold(
+                "code",
+                &format!("GOLD-OWN {}", id.display()),
+                "write-code",
+                &[],
+            )],
+        );
+        assert_eq!(std::fs::read_to_string(&id).unwrap(), before, "{text}");
+        if unconfined {
+            assert!(
+                text.contains("Blocked") && text.contains("Sidekick-Dateien verändert"),
+                "{text}"
+            );
+        }
+        assert!(!fx.repo.join("docs.txt").exists());
+    }
 }
 
 fn find(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -859,77 +885,105 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
 
 #[test]
 fn a_ref_or_head_change_during_a_job_blocks_it_but_is_never_moved_back() {
-    let mut fx = fixture();
-    let before = git(&fx.repo, &["rev-parse", "HEAD"]).trim().to_string();
-    let (_res, text) = run(&mut fx, vec![gold("code", "GOLD-USER", "write-code", &[])]);
-    let after = git(&fx.repo, &["rev-parse", "HEAD"]).trim().to_string();
-    let reported =
-        text.contains("Blocked") && text.contains("nicht zurückgesetzt") && text.contains("HEAD");
-    assert_eq!(before != after, reported, "{text}");
-    assert_eq!(
-        git(&fx.repo, &["log", "-1", "--format=%s"]).trim() == "user",
-        reported
-    );
-    assert!(!fx.repo.join("docs.txt").exists());
+    for unconfined in modes() {
+        let mut fx = fixture_with(unconfined);
+        let before = git(&fx.repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let (_res, text) = run(&mut fx, vec![gold("code", "GOLD-USER", "write-code", &[])]);
+        let after = git(&fx.repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let reported = text.contains("Blocked")
+            && text.contains("nicht zurückgesetzt")
+            && text.contains("HEAD");
+        assert_eq!(before != after, reported, "{text}");
+        if unconfined {
+            assert!(reported, "{text}");
+        }
+        assert_eq!(
+            git(&fx.repo, &["log", "-1", "--format=%s"]).trim() == "user",
+            reported
+        );
+        assert!(!fx.repo.join("docs.txt").exists());
+    }
 }
 
 #[test]
 fn a_symlinked_hooks_dir_or_hook_is_tampering_and_is_replaced_by_the_original() {
-    let mut fx = fixture();
-    let (_res, _text) = run(
-        &mut fx,
-        vec![gold("code", "GOLD-SYMDIR", "write-code", &[])],
-    );
-    let hooks = fx.repo.join(".git/hooks");
-    assert!(!std::fs::symlink_metadata(&hooks)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert!(hooks.join("pre-commit.sample").is_file());
-    let decoy = fx._dir.path().join("decoy");
-    std::fs::write(&decoy, "decoy\n").unwrap();
-    let original = std::fs::read(hooks.join("pre-commit.sample")).unwrap();
-    let (_res, _text) = run(
-        &mut fx,
-        vec![gold(
-            "code2",
-            &format!("GOLD-SYMFILE {}", decoy.display()),
-            "write-code",
-            &[],
-        )],
-    );
-    let hook = hooks.join("pre-commit.sample");
-    assert!(!std::fs::symlink_metadata(&hook)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert_eq!(std::fs::read(&hook).unwrap(), original);
-    assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "decoy\n");
+    for unconfined in modes() {
+        let mut fx = fixture_with(unconfined);
+        let (_res, text) = run(
+            &mut fx,
+            vec![gold("code", "GOLD-SYMDIR", "write-code", &[])],
+        );
+        if unconfined {
+            assert!(
+                text.contains("Blocked") && text.contains("Git-Hooks/Config verändert"),
+                "{text}"
+            );
+        }
+        let hooks = fx.repo.join(".git/hooks");
+        assert!(!std::fs::symlink_metadata(&hooks)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(hooks.join("pre-commit.sample").is_file());
+        let decoy = fx._dir.path().join("decoy");
+        std::fs::write(&decoy, "decoy\n").unwrap();
+        let original = std::fs::read(hooks.join("pre-commit.sample")).unwrap();
+        let (_res, _text) = run(
+            &mut fx,
+            vec![gold(
+                "code2",
+                &format!("GOLD-SYMFILE {}", decoy.display()),
+                "write-code",
+                &[],
+            )],
+        );
+        let hook = hooks.join("pre-commit.sample");
+        assert!(!std::fs::symlink_metadata(&hook)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&hook).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "decoy\n");
+    }
 }
 
 #[test]
 fn common_info_exclude_and_every_worktrees_config_worktree_are_guarded() {
-    let mut fx = fixture();
-    let exclude = fx.repo.join(".git/info/exclude");
-    let original = std::fs::read(&exclude).unwrap();
-    let (_res, text) = run(
-        &mut fx,
-        vec![gold("code", "GOLD-EXCLUDE", "write-code", &[])],
-    );
-    assert_eq!(std::fs::read(&exclude).unwrap(), original, "{text}");
-    let other = fx._dir.path().join("other-wt");
-    git(
-        &fx.repo,
-        &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
-    );
-    let (_res, _text) = run(
-        &mut fx,
-        vec![gold("code2", "GOLD-WTCONFIG", "write-code", &[])],
-    );
-    assert!(!fx
-        .repo
-        .join(".git/worktrees/other-wt/config.worktree")
-        .exists());
+    for unconfined in modes() {
+        let mut fx = fixture_with(unconfined);
+        let exclude = fx.repo.join(".git/info/exclude");
+        let original = std::fs::read(&exclude).unwrap();
+        let (_res, text) = run(
+            &mut fx,
+            vec![gold("code", "GOLD-EXCLUDE", "write-code", &[])],
+        );
+        assert_eq!(std::fs::read(&exclude).unwrap(), original, "{text}");
+        if unconfined {
+            assert!(
+                text.contains("Blocked") && text.contains("Git-Hooks/Config"),
+                "{text}"
+            );
+        }
+        let other = fx._dir.path().join("other-wt");
+        git(
+            &fx.repo,
+            &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+        );
+        let (_res, text) = run(
+            &mut fx,
+            vec![gold("code2", "GOLD-WTCONFIG", "write-code", &[])],
+        );
+        if unconfined {
+            assert!(
+                text.contains("Blocked") && text.contains("Git-Hooks/Config"),
+                "{text}"
+            );
+        }
+        assert!(!fx
+            .repo
+            .join(".git/worktrees/other-wt/config.worktree")
+            .exists());
+    }
 }
 
 #[test]
