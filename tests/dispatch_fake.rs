@@ -132,7 +132,9 @@ fn env(model: &str, register: bool, accepted: usize, action: &str) -> Env {
         )
         .unwrap();
     }
-    let args_file = dir.path().join("args.txt");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let args_file = state.join("args.txt");
     let action_file = dir.path().join("action.sh");
     std::fs::write(&action_file, action).unwrap();
     let claude = dir.path().join("claude");
@@ -160,13 +162,14 @@ fn env(model: &str, register: bool, accepted: usize, action: &str) -> Env {
             Ok(claude_launch(
                 &claude,
                 req,
-                vec![],
+                worker_env(&state),
                 Secrets::new::<[&str; 0], &str>([]),
                 vec![],
                 b.claude_permissions().unwrap(),
             ))
         }),
-        sandbox: agent_sidekick::sandbox::Sandbox::default(),
+        sandbox: agent_sidekick::sandbox::Sandbox::default()
+            .with_exe(env!("CARGO_BIN_EXE_agent-sidekick").into()),
     };
     let log = SessionLog::open(&data_root, &local, "me", "sess").unwrap();
     Env {
@@ -175,6 +178,13 @@ fn env(model: &str, register: bool, accepted: usize, action: &str) -> Env {
         dispatcher,
         log,
     }
+}
+
+fn worker_env(state: &Path) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vec![
+        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+        ("XDG_STATE_HOME".into(), state.into()),
+    ]
 }
 
 fn reports(model: &str) -> String {
@@ -357,7 +367,7 @@ async fn no_write_right_withholds_tools_and_discards_diff() {
         .contains("without write right"));
     assert_eq!(e.log.events()[0].outcome, Outcome::Blocked);
     assert!(r.branch.is_none() && branches(&e.repo).is_empty());
-    let args = std::fs::read_to_string(e.dir.path().join("args.txt")).unwrap();
+    let args = std::fs::read_to_string(e.dir.path().join("state/args.txt")).unwrap();
     let lines: Vec<&str> = args.lines().collect();
     let at = lines
         .iter()
@@ -617,7 +627,7 @@ async fn proposal_mode_returns_patch_without_applying_to_the_target() {
     assert!(!e.repo.join("src/b.rs").exists());
     assert_eq!(e.log.events().len(), 1);
     assert_eq!(e.log.events()[0].outcome, Outcome::Note);
-    let args = std::fs::read_to_string(e.dir.path().join("args.txt")).unwrap();
+    let args = std::fs::read_to_string(e.dir.path().join("state/args.txt")).unwrap();
     assert!(args.contains("<<<SIDEKICK-PATCH"));
     assert!(args.lines().any(|l| l == "--disallowedTools"));
 }
@@ -750,7 +760,7 @@ async fn aliases_resolve_to_registry_ids_and_the_cli_gets_the_full_id() {
     let r = run(&mut e, "opus", Dimension::WriteCode, "g4").await;
     assert_eq!(r.model_id, key("claude-opus-5-5").model_id());
     assert!(r.applied, "{:?}", r.warnings);
-    let args = std::fs::read_to_string(e.dir.path().join("args.txt")).unwrap();
+    let args = std::fs::read_to_string(e.dir.path().join("state/args.txt")).unwrap();
     let lines: Vec<&str> = args.lines().collect();
     let at = lines.iter().position(|l| *l == "--model").unwrap();
     assert_eq!(lines[at + 1], "claude-opus-5-5");
@@ -1121,6 +1131,6 @@ async fn without_a_sandbox_a_write_job_runs_as_proposal_and_says_why() {
         "{:?}",
         r.warnings
     );
-    let args = std::fs::read_to_string(e.dir.path().join("args.txt")).unwrap();
+    let args = std::fs::read_to_string(e.dir.path().join("state/args.txt")).unwrap();
     assert!(args.lines().any(|l| l == "--disallowedTools"), "{args}");
 }

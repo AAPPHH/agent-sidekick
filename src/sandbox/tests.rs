@@ -504,6 +504,7 @@ fn available_sandbox_changes_nothing() {
             program: p("/x/srt"),
             prefix: Vec::new(),
         },
+        exe: p("/x/agent-sidekick"),
         version: "0.0.83".into(),
         loopback: false,
     };
@@ -525,7 +526,7 @@ fn probe_with_missing_srt_reports_cleanly() {
         srt: Some(p("/definitely/not/here/srt")),
         ..SandboxConfig::default()
     };
-    let err = try_probe(&cfg).unwrap_err();
+    let err = try_probe(&cfg, p("/x/agent-sidekick")).unwrap_err();
     assert!(err.contains("does not exist"), "{err}");
     let status = Status::unavailable(&err);
     assert!(!status.detail().contains('\n'));
@@ -551,6 +552,7 @@ fn fake_info() -> Info {
             program: p("/x/srt"),
             prefix: vec!["/x/cli.js".into()],
         },
+        exe: p("/x/agent-sidekick"),
         version: "0.0.83".into(),
         loopback: false,
     }
