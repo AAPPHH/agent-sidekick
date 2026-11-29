@@ -511,6 +511,7 @@ fn fetcher(dir: &Path) -> PathBuf {
     }
   }
   console.log('FETCH-DONE');
+  process.exit(0);
 })();
 "#,
     )
@@ -554,7 +555,7 @@ fn only_the_allow_listed_backend_host_is_reachable() {
     );
     let hp = home_dir.to_string_lossy().into_owned();
     let mut server = fx.start(&config, &[("HOME", &hp), ("USERPROFILE", &hp)]);
-    let (_, text) = fx.run(&mut server, json!({"prompt": "go", "timeout_s": 100}));
+    let (_, text) = fx.run(&mut server, json!({"prompt": "go", "timeout_s": 60}));
     let seen = |api: &fake_api::FakeApi, needle: &str| {
         api.records().iter().any(|r| r.path.contains(needle))
     };
