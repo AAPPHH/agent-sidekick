@@ -1380,17 +1380,20 @@ impl Info {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let dir = std::env::temp_dir().join(format!("agent-sidekick-probe-{}", &id[..16]));
         let settings = dir.with_extension("json");
-        let data = crate::paths::data_dir().map_err(|e| fail(format!("data dir: {e}")))?;
-        let canary = data.join(format!("probe-{}.canary", &id[..16]));
+        let home = crate::paths::home_dir().ok().map(|h| resolve_path(&h));
+        let own: Vec<PathBuf> = existing(own_dirs());
+        let place = own
+            .last()
+            .cloned()
+            .or_else(|| home.clone())
+            .ok_or_else(|| fail("no directory for the probe canary".to_owned()))?;
+        let canary = place.join(format!("probe-{}.canary", &id[..16]));
         let _guard = JobGuard {
             paths: vec![dir.clone(), settings.clone(), canary.clone()],
         };
         create_private_dir(&dir).map_err(|e| fail(format!("probe dir: {e}")))?;
-        std::fs::create_dir_all(&data).map_err(|e| fail(format!("probe canary dir: {e}")))?;
         std::fs::write(&canary, "agent-sidekick-canary")
             .map_err(|e| fail(format!("probe canary: {e}")))?;
-        let home = crate::paths::home_dir().ok().map(|h| resolve_path(&h));
-        let own: Vec<PathBuf> = existing(own_dirs());
         let mut program_dirs = Vec::new();
         if os == Os::Windows {
             program_dirs.extend(exe.parent().map(resolve_path));
