@@ -160,8 +160,10 @@ pub fn find_codex(
 }
 
 pub fn outer_sandbox(launch: &mut Launch) {
+    let mut read_only = false;
     if let Some(i) = launch.args.iter().position(|a| a == "--sandbox") {
         if let Some(v) = launch.args.get_mut(i + 1) {
+            read_only = *v == "read-only";
             *v = "danger-full-access".into();
         }
     }
@@ -177,7 +179,12 @@ pub fn outer_sandbox(launch: &mut Launch) {
         .iter_mut()
         .filter(|l| l.starts_with("sandbox:"))
     {
-        *line = "sandbox: danger-full-access (the OS sandbox enforces read-only)".to_owned();
+        *line = if read_only {
+            "sandbox: danger-full-access (the OS sandbox enforces read-only)"
+        } else {
+            "sandbox: danger-full-access (the OS sandbox confines writes to the job directory)"
+        }
+        .to_owned();
     }
 }
 
