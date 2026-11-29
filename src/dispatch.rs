@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -536,6 +536,9 @@ pub fn name_taken(repo: &Path, work_dir: &Path, id: &str) -> Option<String> {
         .arg("-C")
         .arg(repo)
         .args(["show-ref", "--verify", "--quiet", &branch])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if exists {
