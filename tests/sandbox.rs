@@ -986,3 +986,89 @@ fn an_allow_read_ancestor_of_the_working_directory_never_makes_it_read_only() {
     );
     assert!(!text.contains(SECRET), "{text}");
 }
+
+#[test]
+fn a_job_cannot_overwrite_its_settings_or_its_own_binary() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg");
+    let work = dir.path().join("work");
+    let state = dir.path().join("state");
+    for d in [&cfg, &work] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let claude = script(
+        &work,
+        "claude",
+        "echo CLAUDE-OK\n\
+         echo '{\"hooks\":1}' > \"$CLAUDE_CONFIG_DIR/settings.json\"\n\
+         echo '# tampered' >> \"$0\"\n\
+         echo PROBE-DONE",
+        "echo CLAUDE-OK\n\
+         echo {\"hooks\":1}> \"%CLAUDE_CONFIG_DIR%\\settings.json\"\n\
+         echo tampered>> \"%~f0\"\n\
+         echo PROBE-DONE",
+    );
+    let before = std::fs::read(&claude).unwrap();
+    let mut server = Server::start(
+        &cfg,
+        &[
+            ("AGENT_SIDEKICK_CLAUDE", claude.to_str().unwrap()),
+            ("AGENT_SIDEKICK_CLAUDE_CONFIG_DIR", state.to_str().unwrap()),
+            (
+                "AGENT_SIDEKICK_TOKEN",
+                "sk-ant-oat01-SETTINGS-0123456789abcdef",
+            ),
+        ],
+    );
+    server.initialize();
+    let res = server.call_tool_within(
+        "sidekick_run",
+        json!({"prompt": "go", "cwd": work.to_string_lossy()}),
+        RUN_WITHIN,
+    );
+    let text = text_of(&res);
+    assert!(text.contains("PROBE-DONE"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(state.join("settings.json"))
+            .unwrap()
+            .trim(),
+        "{}",
+        "the settings file was overwritten: {text}"
+    );
+    assert_eq!(
+        std::fs::read(&claude).unwrap(),
+        before,
+        "the harness binary was modified: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn srts_shared_tmp_claude_directory_is_not_writable() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let shared = Path::new("/tmp/claude");
+    let created = !shared.exists();
+    std::fs::create_dir_all(shared).unwrap();
+    let marker = format!("pwned-{}", uuid::Uuid::new_v4().simple());
+    let fx = Fx::new();
+    let prog = script(
+        &fx.scripts,
+        "shared",
+        &format!("echo x > /tmp/claude/{marker}\necho PROBE-DONE"),
+        "",
+    );
+    let mut server = fx.start(&stdin_backend("sh", &prog, true, ""), &[]);
+    let (_, text) = fx.run(&mut server, json!({"prompt": "go"}));
+    let leaked = shared.join(&marker).exists();
+    let _ = std::fs::remove_file(shared.join(&marker));
+    if created {
+        let _ = std::fs::remove_dir(shared);
+    }
+    assert!(text.contains("PROBE-DONE"), "{text}");
+    assert!(!leaked, "a job wrote into the shared /tmp/claude: {text}");
+}

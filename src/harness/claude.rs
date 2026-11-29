@@ -411,7 +411,17 @@ mod tests {
             let b = resolved(&config(extra));
             for name in ["s", "e"] {
                 let l = launch(&b, name, None);
-                assert_eq!(args(&l), ["-p", "--max-turns", "5", "--", "do it"]);
+                assert_eq!(
+                    args(&l),
+                    [
+                        "-p",
+                        "--max-turns",
+                        "5",
+                        "--strict-mcp-config",
+                        "--",
+                        "do it"
+                    ]
+                );
                 assert!(has(&l, "permission_mode: default"), "{:?}", l.header);
                 assert!(has(&l, "allowed_tools: (none: read-only tools)"));
                 assert!(has(&l, "disallowed_tools: (none)"));
@@ -429,6 +439,7 @@ mod tests {
                     "-p",
                     "--max-turns",
                     "5",
+                    "--strict-mcp-config",
                     "--permission-mode",
                     "acceptEdits",
                     "--allowedTools",
@@ -451,6 +462,7 @@ mod tests {
                     "-p",
                     "--max-turns",
                     "5",
+                    "--strict-mcp-config",
                     "--allowedTools",
                     "Bash",
                     "Edit",
@@ -473,6 +485,7 @@ mod tests {
                     "-p",
                     "--max-turns",
                     "5",
+                    "--strict-mcp-config",
                     "--allowedTools",
                     "Read",
                     "Grep",
@@ -504,6 +517,7 @@ mod tests {
                         "-p",
                         "--max-turns",
                         "5",
+                        "--strict-mcp-config",
                         "--permission-mode",
                         "dontAsk",
                         "--allowedTools",
@@ -528,6 +542,7 @@ mod tests {
                 "-p",
                 "--max-turns",
                 "5",
+                "--strict-mcp-config",
                 "--disallowedTools",
                 "WebFetch",
                 "--",

@@ -82,17 +82,24 @@ fn deny_write_covers_exec_locations_and_binaries_under_a_writable_root() {
         vec![
             p("/s/claude/settings.json"),
             p("/w/repo/target/release/agent-sidekick"),
-            p("/w/repo/node_modules")
+            p("/w/repo/node_modules"),
+            p("/tmp/claude"),
+            p("/private/tmp/claude")
         ]
     );
     i.writable = false;
     assert_eq!(
         Policy::compute(&i).unwrap().deny_write,
-        vec![p("/s/claude/settings.json")]
+        vec![
+            p("/s/claude/settings.json"),
+            p("/tmp/claude"),
+            p("/private/tmp/claude")
+        ]
     );
+    i.os = Os::Windows;
     assert_eq!(
-        Policy::compute(&i).unwrap().settings_json()["filesystem"]["denyWrite"],
-        serde_json::json!(["/s/claude/settings.json"])
+        Policy::compute(&i).unwrap().deny_write,
+        vec![p("/s/claude/settings.json")]
     );
 }
 
@@ -114,7 +121,7 @@ fn state_dirs_come_from_the_backend_never_from_the_environment() {
 }
 
 #[test]
-fn exec_locations_list_only_existing_paths() {
+fn exec_locations_are_listed_and_created_when_missing() {
     let dir = tempfile::tempdir().unwrap();
     let text = format!(
         "[backends.b]\ndescription = \"d\"\ndefault = true\ntype = \"claude-oauth\"\nconfig_dir = '{}'\n",
@@ -131,14 +138,27 @@ fn exec_locations_list_only_existing_paths() {
         .get("b")
         .unwrap()
         .clone();
-    assert!(exec_locations(Some(&b)).is_empty());
-    std::fs::write(dir.path().join("settings.json"), "{}").unwrap();
-    std::fs::create_dir(dir.path().join("hooks")).unwrap();
-    let found = exec_locations(Some(&b));
+    let all = exec_locations(Some(&b));
+    assert!(all.iter().all(|p| !p.exists()));
+    ensure_exec_locations(&all).unwrap();
+    assert!(all.iter().all(|p| p.exists()));
     assert_eq!(
-        found,
-        vec![dir.path().join("settings.json"), dir.path().join("hooks")]
+        std::fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+        "{}"
     );
+    assert!(dir.path().join("hooks").is_dir());
+    std::fs::write(dir.path().join("settings.json"), "{\"keep\":1}").unwrap();
+    ensure_exec_locations(&all).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("settings.json")).unwrap(),
+        "{\"keep\":1}"
+    );
+    let oc = backend("harness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = \"http://10.0.0.5:8000/v1\"\nmodels = [\"m\"]\n");
+    let names: Vec<String> = exec_locations(Some(&oc))
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&"config.json".to_owned()) && names.contains(&"config".to_owned()));
 }
 
 #[test]

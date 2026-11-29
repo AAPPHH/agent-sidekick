@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Paths are folded lexically before the checks (`..`, relative entries are refused, case-insensitive on macOS and Windows); only the job's own worktree is exempt inside the data directory.
 - Loopback names (`localhost`, `*.localhost`) get `host`, `127.0.0.1` and `[::1]` entries; loopback, private and link-local entries in `domains` need a port, unspecified addresses are rejected; link-local resolutions are never allowed automatically.
 - The probe also writes outside the allowed paths and requires that to fail; its cache key covers the `[sandbox]` section. A Windows `--allow-loopback` install shows `loopback open` in the sandbox description.
+- srt's shared `/tmp/claude` is denyWrite; claude jobs run with `--strict-mcp-config`; the settings, hook, plugin and config locations of each harness are created when missing so they are read-only from the first job; the ask socket line is capped at 64 KiB with a 10 s proof timeout.
 - `[sandbox] srt` must be an absolute path. The Gemini template allows `generativelanguage.googleapis.com`.
 
 ## [0.9.2] - 2026-10-28
