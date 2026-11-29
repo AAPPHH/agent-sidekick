@@ -203,7 +203,11 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("cfg");
         let work = dir.path().join("work");
-        let rec = dir.path().join("rec");
+        let rec = config_dir
+            .join("opencode")
+            .join("oc")
+            .join("home")
+            .join("rec");
         let real_home = dir.path().join("real-home");
         let bin = dir.path().join("bin");
         for d in [&config_dir, &work, &real_home, &bin] {

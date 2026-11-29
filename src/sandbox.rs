@@ -387,6 +387,7 @@ fn capture(mut cmd: Command, timeout: Duration) -> Result<Captured, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
     srt: Srt,
+    exe: PathBuf,
     pub version: String,
     loopback: bool,
 }
@@ -432,8 +433,8 @@ impl Status {
 
 static CACHE: Mutex<Option<(Instant, String, Status)>> = Mutex::new(None);
 
-pub fn probe_cached(cfg: &SandboxConfig) -> Status {
-    let key = format!("{:?}|{:?}", std::env::var_os(ENV_SRT), cfg.srt);
+pub fn probe_cached(cfg: &SandboxConfig, exe: Option<&Path>) -> Status {
+    let key = format!("{:?}|{:?}|{:?}", std::env::var_os(ENV_SRT), cfg.srt, exe);
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -442,7 +443,7 @@ pub fn probe_cached(cfg: &SandboxConfig) -> Status {
             return status.clone();
         }
     }
-    let status = match try_probe(cfg) {
+    let status = match launcher_exe(exe).and_then(|exe| try_probe(cfg, exe)) {
         Ok(info) => Status::Available(info),
         Err(reason) => Status::unavailable(&reason),
     };
@@ -468,7 +469,14 @@ pub fn wants_loopback(os: Os, raw_stderr: &str) -> bool {
     os == Os::Windows && raw_stderr.contains("allowLocalBinding")
 }
 
-fn try_probe(cfg: &SandboxConfig) -> Result<Info, String> {
+fn launcher_exe(exe: Option<&Path>) -> Result<PathBuf, String> {
+    match exe {
+        Some(e) => Ok(e.to_path_buf()),
+        None => std::env::current_exe().map_err(|e| format!("current exe: {e}")),
+    }
+}
+
+fn try_probe(cfg: &SandboxConfig, exe: PathBuf) -> Result<Info, String> {
     let srt = Srt::locate(cfg)?;
     let mut version_cmd = srt.command();
     version_cmd.arg("--version");
@@ -479,6 +487,7 @@ fn try_probe(cfg: &SandboxConfig) -> Result<Info, String> {
     let mut info = Info {
         version: check_version(&format!("{} {}", out.stdout, out.stderr))?,
         srt,
+        exe,
         loopback: false,
     };
     match info.run_probe(cfg) {
@@ -495,17 +504,28 @@ fn try_probe(cfg: &SandboxConfig) -> Result<Info, String> {
 pub struct Sandbox {
     cfg: SandboxConfig,
     forced: Option<Status>,
+    exe: Option<PathBuf>,
 }
 
 impl Sandbox {
     pub fn new(cfg: SandboxConfig) -> Self {
-        Self { cfg, forced: None }
+        Self {
+            cfg,
+            forced: None,
+            exe: None,
+        }
+    }
+
+    pub fn with_exe(mut self, exe: PathBuf) -> Self {
+        self.exe = Some(exe);
+        self
     }
 
     pub fn with_status(status: Status) -> Self {
         Self {
             cfg: SandboxConfig::default(),
             forced: Some(status),
+            exe: None,
         }
     }
 
@@ -516,7 +536,7 @@ impl Sandbox {
     pub fn status(&self) -> Status {
         self.forced
             .clone()
-            .unwrap_or_else(|| probe_cached(&self.cfg))
+            .unwrap_or_else(|| probe_cached(&self.cfg, self.exe.as_deref()))
     }
 
     pub async fn status_async(&self) -> Status {
@@ -1231,7 +1251,7 @@ pub fn probe_launcher(canary: Option<&Path>) -> anyhow::Result<ExitCode> {
 }
 
 pub fn check_command(cfg: &SandboxConfig) -> anyhow::Result<ExitCode> {
-    let status = probe_cached(cfg);
+    let status = probe_cached(cfg, None);
     println!("{}", status.detail());
     Ok(if status.available() {
         ExitCode::SUCCESS
@@ -1356,7 +1376,7 @@ impl Info {
     fn run_probe(&self, cfg: &SandboxConfig) -> Result<(), ProbeFailure> {
         let os = Os::current();
         let fail = ProbeFailure::plain;
-        let exe = std::env::current_exe().map_err(|e| fail(format!("current exe: {e}")))?;
+        let exe = self.exe.clone();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let dir = std::env::temp_dir().join(format!("agent-sidekick-probe-{}", &id[..16]));
         let settings = dir.with_extension("json");
@@ -1439,7 +1459,7 @@ impl Info {
         resolve: &dyn Fn(&str, u16) -> Vec<IpAddr>,
     ) -> Result<(Launch, JobGuard), String> {
         let os = Os::current();
-        let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+        let exe = self.exe.clone();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let base = job.root.join("sandbox");
         let dir = base.join(&id[..16]);

@@ -191,9 +191,11 @@ fn fixture() -> Fx {
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::create_dir_all(&checkout).unwrap();
     git(&checkout, &["init", "-q", "-b", "main"]);
-    let worker = dir.path().join("fakecmd.sh");
-    let other = dir.path().join("othercmd.sh");
-    let claude = dir.path().join("fakeclaude");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let worker = bin.join("fakecmd.sh");
+    let other = bin.join("othercmd.sh");
+    let claude = bin.join("fakeclaude");
     script(&worker, WORKER);
     script(&other, WORKER);
     script(&claude, CLAUDE);

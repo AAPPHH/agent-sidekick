@@ -28,10 +28,12 @@ fn fixture(register: bool) -> (tempfile::TempDir, Server, std::path::PathBuf) {
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::create_dir_all(&checkout).unwrap();
     sh(&checkout, &["init", "-q", "-b", "main"]);
-    let script = dir.path().join("fakecmd.sh");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("fakecmd.sh");
     std::fs::write(&script, "#!/bin/sh\necho RAN\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let bad = dir.path().join("bad.sh");
+    let bad = bin.join("bad.sh");
     std::fs::write(&bad, "#!/bin/sh\necho BAD\nexit 1\n").unwrap();
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(

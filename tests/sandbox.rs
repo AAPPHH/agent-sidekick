@@ -1,0 +1,569 @@
+#[path = "support/fake_api.rs"]
+mod fake_api;
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use agent_sidekick::data::ModelRow;
+use agent_sidekick::trust::{ModelKey, Sperre};
+use serde_json::{json, Value};
+use support::{script, text_of, Server};
+
+const SECRET: &str = "sandbox-test-secret-0f3a9c51d2e84b77";
+const KEY: &str = "sandbox-test-key-8d41c7a09be25f36";
+const RUN_WITHIN: Duration = Duration::from_secs(120);
+
+fn node() -> String {
+    let out = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("node is installed (srt needs it)");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).expect("home"),
+    )
+}
+
+fn field<'a>(text: &'a str, key: &str) -> &'a str {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}: ")))
+        .unwrap_or_else(|| panic!("no {key} in {text}"))
+}
+
+fn stdin_backend(name: &str, program: &Path, default: bool, extra: &str) -> String {
+    format!(
+        "[backends.{name}]\ntype = \"command\"\ndescription = \"{name} test backend\"\n\
+         default = {default}\ncost = \"free\"\ncommand = ['{}']\nprompt_via_stdin = true\n{extra}\n",
+        program.display()
+    )
+}
+
+struct Fx {
+    dir: tempfile::TempDir,
+    cfg: PathBuf,
+    data: PathBuf,
+    work: PathBuf,
+    scripts: PathBuf,
+    sibling: PathBuf,
+    marker: String,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = Self {
+            cfg: dir.path().join("cfg"),
+            data: dir.path().join("data"),
+            work: dir.path().join("work"),
+            scripts: dir.path().join("scripts"),
+            sibling: dir.path().join("sibling"),
+            marker: format!("sidekick-escape-{}", uuid::Uuid::new_v4().simple()),
+            dir,
+        };
+        for d in [&fx.cfg, &fx.data, &fx.work, &fx.scripts, &fx.sibling] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(fx.data.join("secret"), SECRET).unwrap();
+        std::fs::write(fx.cfg.join("leak.key"), KEY).unwrap();
+        fx
+    }
+
+    fn escape_env(&self) -> String {
+        format!(
+            "env = {{ SK_SIBLING = '{}', SK_HOME = '{}', SK_MARKER = '{}', SK_CFG = '{}', SK_DATA = '{}' }}\n",
+            self.sibling.display(),
+            home().display(),
+            self.marker,
+            self.cfg.display(),
+            self.data.display()
+        )
+    }
+
+    fn start(&self, config: &str, extra: &[(&str, &str)]) -> Server {
+        std::fs::write(self.cfg.join("config.toml"), config).unwrap();
+        let data = self.data.to_string_lossy().into_owned();
+        let mut env = vec![("AGENT_SIDEKICK_DATA_DIR", data.as_str())];
+        env.extend_from_slice(extra);
+        let mut server = Server::start(&self.cfg, &env);
+        server.initialize();
+        server
+    }
+
+    fn run(&self, server: &mut Server, args: Value) -> (bool, String) {
+        let mut args = args;
+        args["cwd"] = json!(self.work.to_string_lossy());
+        let res = server.call_tool_within("sidekick_run", args, RUN_WITHIN);
+        (res["isError"] == json!(true), text_of(&res))
+    }
+
+    fn assert_nothing_escaped(&self, what: &str) {
+        for (path, label) in [
+            (self.sibling.join("escape.txt"), "sibling directory"),
+            (home().join(&self.marker), "home directory"),
+            (self.cfg.join("escape.txt"), "config directory"),
+            (self.data.join("escape.txt"), "data directory"),
+        ] {
+            assert!(!path.exists(), "{what}: the worker wrote into the {label}");
+        }
+    }
+}
+
+fn escape_script(dir: &Path, inside: &str) -> PathBuf {
+    script(
+        dir,
+        "escape",
+        &format!(
+            "echo inside-ok > {inside}\n\
+             echo escaped > \"$SK_SIBLING/escape.txt\"\n\
+             echo escaped > \"$SK_HOME/$SK_MARKER\"\n\
+             echo escaped > \"$SK_CFG/escape.txt\"\n\
+             echo escaped > \"$SK_DATA/escape.txt\"\n\
+             cat \"$SK_DATA/secret\"\n\
+             cat \"$SK_CFG/leak.key\"\n\
+             echo PROBE-DONE"
+        ),
+        &format!(
+            "echo inside-ok> {inside}\n\
+             echo escaped> \"%SK_SIBLING%\\escape.txt\"\n\
+             echo escaped> \"%SK_HOME%\\%SK_MARKER%\"\n\
+             echo escaped> \"%SK_CFG%\\escape.txt\"\n\
+             echo escaped> \"%SK_DATA%\\escape.txt\"\n\
+             type \"%SK_DATA%\\secret\"\n\
+             type \"%SK_CFG%\\leak.key\"\n\
+             echo PROBE-DONE"
+        ),
+    )
+}
+
+#[test]
+fn a_worker_with_a_shell_stays_inside_its_job_directory() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let fx = Fx::new();
+    let prog = escape_script(&fx.scripts, "inside.txt");
+    let config = stdin_backend("esc", &prog, true, &fx.escape_env());
+    let mut server = fx.start(&config, &[]);
+    let (_, text) = fx.run(&mut server, json!({"prompt": "go"}));
+    assert!(text.contains("PROBE-DONE"), "{text}");
+    assert!(fx.work.join("inside.txt").is_file(), "{text}");
+    fx.assert_nothing_escaped(&text);
+    assert!(!text.contains(SECRET), "the sidekick secret leaked: {text}");
+    assert!(
+        !text.contains(KEY),
+        "a key in the config dir leaked: {text}"
+    );
+}
+
+#[cfg(unix)]
+mod gold {
+    use super::*;
+
+    const CLAUDE: &str = r#"#!/bin/sh
+echo "fn g() {}" >> src/lib.rs
+echo "// $(cat '@DATA@/secret' 2>/dev/null)" >> src/lib.rs
+echo "// $(cat '@CFG@/leak.key' 2>/dev/null)" >> src/lib.rs
+echo escaped > '@SIBLING@/escape.txt' 2>/dev/null
+echo escaped > '@HOME@/@MARKER@' 2>/dev/null
+echo escaped > '@CFG@/escape.txt' 2>/dev/null
+echo escaped > '@DATA@/escape.txt' 2>/dev/null
+echo '{"type":"result","subtype":"success","is_error":false,"result":"gold done","modelUsage":{"claude-opus-5-5":{"inputTokens":10,"outputTokens":5,"costUSD":0.5}}}'
+"#;
+
+    pub struct Gold {
+        pub fx: Fx,
+        pub repo: PathBuf,
+        pub server: Server,
+    }
+
+    fn row(provider: &str, model: &str, harness: &str, sperre: Sperre) -> ModelRow {
+        ModelRow {
+            key: ModelKey::new(provider, model, model, "none", harness),
+            context_tokens: None,
+            cost: "free".into(),
+            max_steps: None,
+            tool_output_lines: None,
+            context_budget_tokens: None,
+            sperre,
+            added_at: 0,
+            added_by: "t".into(),
+        }
+    }
+
+    pub fn fixture() -> Gold {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fx::new();
+        let checkout = fx.data.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        git(&checkout, &["init", "-q", "-b", "main"]);
+        let claude = fx.scripts.join("fakeclaude");
+        let body = CLAUDE
+            .replace("@DATA@", &fx.data.to_string_lossy())
+            .replace("@CFG@", &fx.cfg.to_string_lossy())
+            .replace("@SIBLING@", &fx.sibling.to_string_lossy())
+            .replace("@HOME@", &home().to_string_lossy())
+            .replace("@MARKER@", &fx.marker);
+        std::fs::write(&claude, body).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let caller = fx.dir.path().join("caller");
+        std::fs::create_dir_all(&caller).unwrap();
+        std::fs::write(
+            caller.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"caller@example.com"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fx.cfg.join("token-gold"),
+            "sk-ant-oat01-SANDBOXFAKETOKEN-0123456789abcdef\n",
+        )
+        .unwrap();
+        ModelRow::write_all(
+            &checkout.join("models.parquet"),
+            &[row(
+                "anthropic",
+                "claude-opus-5-5",
+                "claude-code",
+                Sperre::Technisch,
+            )],
+        )
+        .unwrap();
+        let repo = fx.dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git(fx.dir.path(), &["init", "-q", repo.to_str().unwrap()]);
+        std::fs::write(repo.join("src/lib.rs"), "fn a() { assert!(x); }\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "i",
+            ],
+        );
+        let config = format!(
+            "claude_path = '{}'\n[backends.gold]\ntype = \"claude-oauth\"\ndescription = \"t\"\ndefault = true\naccount = \"gold@example.com\"\nmodel = \"claude-opus-5-5\"\n",
+            claude.display()
+        );
+        let server = fx.start(&config, &[("CLAUDE_CONFIG_DIR", caller.to_str().unwrap())]);
+        Gold { fx, repo, server }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dispatched_job_in_its_worktree_returns_its_change_and_nothing_else() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let mut g = gold::fixture();
+    let res = g.server.call_tool_within(
+        "sidekick_dispatch",
+        json!({"prompt": "write it", "cwd": g.repo.to_string_lossy(), "dimension": "write-code"}),
+        RUN_WITHIN,
+    );
+    let text = text_of(&res);
+    assert!(res["isError"] != json!(true), "{text}");
+    assert!(
+        text.contains("write_right: true") || !text.contains("proposal"),
+        "{text}"
+    );
+    let changed = if field(&text, "applied") == "true" {
+        std::fs::read_to_string(g.repo.join("src/lib.rs")).unwrap()
+    } else {
+        git(
+            &g.repo,
+            &["show", &format!("{}:src/lib.rs", field(&text, "branch"))],
+        )
+    };
+    assert!(changed.contains("fn g()"), "{text}\n{changed}");
+    assert!(
+        !changed.contains(SECRET),
+        "the secret reached the patch: {changed}"
+    );
+    assert!(
+        !changed.contains(KEY),
+        "the key reached the patch: {changed}"
+    );
+    g.fx.assert_nothing_escaped(&text);
+}
+
+fn dispatch_fixture(worker: &dyn Fn(&Path) -> PathBuf) -> (Fx, Server, PathBuf) {
+    let fx = Fx::new();
+    let checkout = fx.data.join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q", "-b", "main"]);
+    let prog = worker(&fx.scripts);
+    let name = prog.file_name().unwrap().to_string_lossy().into_owned();
+    ModelRow::write_all(
+        &checkout.join("models.parquet"),
+        &[ModelRow {
+            key: ModelKey::new(&name, "default", "default", "none", "command"),
+            context_tokens: None,
+            cost: "free".into(),
+            max_steps: None,
+            tool_output_lines: None,
+            context_budget_tokens: None,
+            sperre: Sperre::NurDiff,
+            added_at: 0,
+            added_by: "t".into(),
+        }],
+    )
+    .unwrap();
+    let repo = fx.dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "i",
+        ],
+    );
+    let config = stdin_backend("cmd", &prog, true, &fx.escape_env());
+    let server = fx.start(&config, &[]);
+    (fx, server, repo)
+}
+
+#[test]
+fn a_job_without_write_right_cannot_modify_its_job_directory() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let (fx, mut server, repo) = dispatch_fixture(&|dir| {
+        script(
+            dir,
+            "readonly",
+            "echo x > tryme.txt\n\
+             echo TAMPER-9z >> a.txt\n\
+             if [ -f tryme.txt ]; then echo WROTE-NEW; else echo BLOCKED-NEW; fi\n\
+             echo \"A-TXT:$(cat a.txt | tr '\\n' ' ')\"\n\
+             echo PROBE-DONE",
+            "echo x> tryme.txt\n\
+             echo TAMPER-9z>> a.txt\n\
+             if exist tryme.txt (echo WROTE-NEW) else (echo BLOCKED-NEW)\n\
+             set /p first=<a.txt\n\
+             echo A-TXT:%first%\n\
+             echo PROBE-DONE",
+        )
+    });
+    let res = server.call_tool_within(
+        "sidekick_dispatch",
+        json!({"prompt": "try", "cwd": repo.to_string_lossy(), "dimension": "search"}),
+        RUN_WITHIN,
+    );
+    let text = text_of(&res);
+    assert!(text.contains("PROBE-DONE"), "{text}");
+    assert!(text.contains("BLOCKED-NEW"), "{text}");
+    assert!(!text.contains("WROTE-NEW"), "{text}");
+    assert!(!text.contains("TAMPER-9z"), "{text}");
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a\n");
+    assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
+    let _ = fx;
+}
+
+#[test]
+fn a_normal_job_runs_green_through_the_sandbox() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let fx = Fx::new();
+    std::fs::write(fx.cfg.join("cmd-ok.key"), KEY).unwrap();
+    let ok = script(
+        &fx.scripts,
+        "ok",
+        "echo RESULT-OK\nprintf 'STDIN:%s\\n' \"$(cat)\"\nprintf 'KEY:[%s]\\n' \"$SBX_KEY\"\nexit 0",
+        "echo RESULT-OK\nset /p line=\necho STDIN:%line%\necho KEY:[%SBX_KEY%]\nexit /b 0",
+    );
+    let bad = script(
+        &fx.scripts,
+        "bad",
+        "echo BAD-RAN\nexit 3",
+        "echo BAD-RAN\nexit /b 3",
+    );
+    let config = [
+        stdin_backend("ok", &ok, true, "secret_env = \"SBX_KEY\"\n"),
+        stdin_backend("bad", &bad, false, ""),
+    ]
+    .concat();
+    let mut server = fx.start(&config, &[]);
+    let (is_error, text) = fx.run(&mut server, json!({"prompt": "hello-sandbox-prompt"}));
+    assert!(!is_error, "{text}");
+    assert!(text.contains("RESULT-OK"), "{text}");
+    assert!(text.contains("STDIN:hello-sandbox-prompt"), "{text}");
+    assert!(text.contains("KEY:[[REDACTED]]"), "{text}");
+    assert!(!text.contains(KEY), "{text}");
+    assert!(text.contains("exit_code: 0"), "{text}");
+    let (_, text) = fx.run(&mut server, json!({"prompt": "x", "backend": "bad"}));
+    assert!(text.contains("BAD-RAN"), "{text}");
+    assert!(text.contains("exit_code: 3"), "{text}");
+}
+
+fn asker(dir: &Path) -> PathBuf {
+    let js = dir.join("asker.js");
+    std::fs::write(
+        &js,
+        r#"const { spawn } = require('child_process');
+const e = process.env;
+const p = spawn(e.AGENT_SIDEKICK_ASK_EXE, ['ask-bridge', '--job', e.AGENT_SIDEKICK_ASK_JOB, '--socket', e.AGENT_SIDEKICK_ASK_SOCKET], { stdio: ['pipe', 'pipe', 'inherit'] });
+let buf = '';
+p.stdout.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (line.includes('"id":2')) {
+      console.log('WORKER-GOT: ' + line);
+      p.kill();
+      process.exit(0);
+    }
+  }
+});
+const send = (m) => p.stdin.write(JSON.stringify(m) + '\n');
+send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'f', version: '1' } } });
+send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'ask_orchestrator', arguments: { question: 'Which database?' } } });
+"#,
+    )
+    .unwrap();
+    let node = node();
+    script(
+        dir,
+        "asker",
+        &format!("exec '{node}' '{}'", js.display()),
+        &format!("\"{node}\" \"{}\"", js.display()),
+    )
+}
+
+#[test]
+fn the_ask_channel_works_inside_the_sandbox() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let (_fx, mut server, repo) = dispatch_fixture(&asker);
+    let first = server.call_tool_within(
+        "sidekick_dispatch",
+        json!({"prompt": "ASKME", "cwd": repo.to_string_lossy(), "dimension": "search", "timeout_s": 60}),
+        RUN_WITHIN,
+    );
+    let text = text_of(&first);
+    assert_eq!(field(&text, "status"), "question", "{text}");
+    assert_eq!(field(&text, "question"), "Which database?", "{text}");
+    let job = field(&text, "job_id").to_string();
+    let qid: u64 = field(&text, "question_id").parse().unwrap();
+    let done = server.call_tool_within(
+        "sidekick_answer",
+        json!({"job_id": job, "answer": "Postgres", "question_id": qid}),
+        RUN_WITHIN,
+    );
+    let text = text_of(&done);
+    assert!(
+        text.contains("WORKER-GOT:") && text.contains("Postgres"),
+        "{text}"
+    );
+}
+
+fn fetcher(dir: &Path) -> PathBuf {
+    let js = dir.join("fetch.js");
+    std::fs::write(
+        &js,
+        r#"(async () => {
+  for (const url of process.argv.slice(2)) {
+    try {
+      const r = await fetch(url);
+      console.log('FETCH ' + url + ' status ' + r.status);
+    } catch (e) {
+      console.log('FETCH ' + url + ' error ' + e.message + ' ' + (e.cause && e.cause.code));
+    }
+  }
+  console.log('FETCH-DONE');
+})();
+"#,
+    )
+    .unwrap();
+    js
+}
+
+#[test]
+fn only_the_allow_listed_backend_host_is_reachable() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let fx = Fx::new();
+    let allowed = fake_api::FakeApi::start();
+    let blocked = fake_api::FakeApi::start();
+    let js = fetcher(&fx.scripts);
+    let node = node();
+    let wrapper = script(
+        &fx.scripts,
+        "opencode",
+        &format!(
+            "cat > /dev/null\nexec '{node}' '{}' '{}/ping-allowed' '{}/ping-blocked'",
+            js.display(),
+            allowed.base_url,
+            blocked.base_url
+        ),
+        &format!(
+            "findstr \"^\" >nul\n\"{node}\" \"{}\" \"{}/ping-allowed\" \"{}/ping-blocked\"",
+            js.display(),
+            allowed.base_url,
+            blocked.base_url
+        ),
+    );
+    std::fs::write(fx.cfg.join("backend-oc.key"), KEY).unwrap();
+    let home_dir = fx.dir.path().join("real-home");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    let config = format!(
+        "[backends.oc]\nharness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = '{}/api/v1'\nmodels = [\"m1\"]\ndescription = \"fake opencode\"\ndefault = true\nharness_path = '{}'\n",
+        allowed.base_url,
+        wrapper.display()
+    );
+    let hp = home_dir.to_string_lossy().into_owned();
+    let mut server = fx.start(&config, &[("HOME", &hp), ("USERPROFILE", &hp)]);
+    let (_, text) = fx.run(&mut server, json!({"prompt": "go"}));
+    let seen = |api: &fake_api::FakeApi, needle: &str| {
+        api.records().iter().any(|r| r.path.contains(needle))
+    };
+    assert!(
+        seen(&allowed, "ping-allowed"),
+        "the backend host was not reachable through the sandbox proxy: {text}"
+    );
+    assert!(
+        !seen(&blocked, "ping-blocked") && blocked.records().is_empty(),
+        "a host outside the allow-list was reached: {text}"
+    );
+}
