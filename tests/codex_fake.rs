@@ -483,7 +483,7 @@ fn not_logged_in_fails_before_start_and_falls_back() {
     let config = format!(
         "{}\n{}",
         f.cx_backend(true, "auth = \"chatgpt\"", &answer_lines(ANSWER), 0),
-        good_backend(f.dir.path())
+        good_backend(&f.dir.path().join("bin"))
     );
     let mut server = f.start(&config, &[]);
     let (is_error, text) = f.run(&mut server, json!({"prompt": "hi"}));
@@ -508,7 +508,7 @@ fn turn_failed_is_reported_and_falls_back() {
     let config = format!(
         "{}\n{}",
         f.cx_backend(true, "auth = \"chatgpt\"", &failed_lines(), 1),
-        good_backend(f.dir.path())
+        good_backend(&f.dir.path().join("bin"))
     );
     let mut server = f.start(&config, &[]);
     let (is_error, text) = f.run(&mut server, json!({"prompt": "hi"}));
@@ -576,14 +576,14 @@ fn claude_falls_back_to_codex_and_the_oauth_token_stays_behind() {
     #[cfg(unix)]
     let claude = {
         use std::os::unix::fs::PermissionsExt;
-        let path = f.dir.path().join("claude");
+        let path = f.dir.path().join("bin").join("claude");
         std::fs::write(&path, "#!/bin/sh\necho CLAUDE-FAILED\nexit 3\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     };
     #[cfg(windows)]
     let claude = {
-        let path = f.dir.path().join("claude.cmd");
+        let path = f.dir.path().join("bin").join("claude.cmd");
         std::fs::write(&path, "@echo off\r\necho CLAUDE-FAILED\r\nexit /b 3\r\n").unwrap();
         path
     };

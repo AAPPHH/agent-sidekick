@@ -500,7 +500,7 @@ fn no_answer_counts_as_failure_and_falls_back_to_command() {
         return;
     }
     let f = Fixture::new();
-    let (_good, invocation) = good_script(f.dir.path());
+    let (_good, invocation) = good_script(&f.dir.path().join("bin"));
     let config = format!(
         "{}\n[backends.good]\nharness = \"command\"\ndescription = \"good\"\n{invocation}",
         f.oc_backend(true, &rejected_lines(), 0)
@@ -537,7 +537,7 @@ fn rate_limit_falls_back_to_command() {
         return;
     }
     let f = Fixture::new();
-    let (_good, invocation) = good_script(f.dir.path());
+    let (_good, invocation) = good_script(&f.dir.path().join("bin"));
     let config = format!(
         "{}\n[backends.good]\nharness = \"command\"\ndescription = \"good\"\n{invocation}",
         f.oc_backend(true, &rate_limit_lines(), 0)
@@ -569,7 +569,7 @@ fn rate_limited_backend_cools_down() {
         return;
     }
     let f = Fixture::new();
-    let (_good, invocation) = good_script(f.dir.path());
+    let (_good, invocation) = good_script(&f.dir.path().join("bin"));
     let canned = ev(
         json!({"type":"error","sessionID":"s1","error":{"name":"APIError","data":{"message":"Rate limit reached. Please try again in 30s","statusCode":429}}}),
     ) + "\n";
@@ -699,7 +699,7 @@ fn claude_falls_back_to_opencode_and_the_oauth_token_stays_behind() {
         return;
     }
     let f = Fixture::new();
-    let claude = failing_claude(f.dir.path());
+    let claude = failing_claude(&f.dir.path().join("bin"));
     let config = format!(
         "[backends.sidekick]\nharness = \"claude\"\ndescription = \"claude account\"\naccount = \"claude-user@example.com\"\n\
          default = true\nconfig_dir = '{}'\n\n{}",
