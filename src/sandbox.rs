@@ -78,8 +78,16 @@ impl SandboxConfig {
                 }
             }
         }
-        if self.srt.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
-            return Err("sandbox.srt: empty path".into());
+        if let Some(p) = &self.srt {
+            if p.as_os_str().is_empty() {
+                return Err("sandbox.srt: empty path".into());
+            }
+            if !p.is_absolute() {
+                return Err(format!(
+                    "sandbox.srt: `{}` is not an absolute path (`~` is not expanded)",
+                    p.display()
+                ));
+            }
         }
         Ok(())
     }
