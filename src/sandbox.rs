@@ -630,6 +630,7 @@ pub struct PolicyInput {
     pub ask_socket: Option<PathBuf>,
     pub job_dir: PathBuf,
     pub designed: Vec<PathBuf>,
+    pub srt_tmp: Option<PathBuf>,
     pub socket_hides: Vec<PathBuf>,
     pub domains: Vec<String>,
     pub extra_allow_read: Vec<PathBuf>,
@@ -703,6 +704,7 @@ impl Policy {
             Some("is or contains the sidekick config or data directory")
         } else if i.own_dirs.iter().any(|d| c(d, path))
             && !i.designed.iter().any(|d| c(d, path))
+            && !i.srt_tmp.iter().any(|d| c(d, path))
             && !i.state_dirs.iter().any(|d| c(d, path))
             && !i.ask_dir.iter().any(|d| c(d, path))
             && !c(&i.job_dir, path)
@@ -743,6 +745,7 @@ impl Policy {
         allow_read.extend(i.program_dirs.iter().cloned());
         allow_read.extend(i.state_dirs.iter().cloned());
         allow_read.extend(i.ask_dir.iter().cloned());
+        allow_read.extend(i.srt_tmp.iter().cloned());
         allow_read.push(i.job_dir.clone());
         allow_read.extend(i.extra_allow_read.iter().cloned());
         for p in &allow_read {
@@ -1385,6 +1388,15 @@ fn own_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+fn srt_tmp_dir(root: &Path, id: &str) -> PathBuf {
+    let own = root.join("s").join(&id[16..24]);
+    if own.as_os_str().len() + 36 <= 100 {
+        own
+    } else {
+        PathBuf::from("/tmp").join(format!("sk-{}", &id[16..24]))
+    }
+}
+
 fn existing(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dedup(
         dirs.into_iter()
@@ -1512,10 +1524,15 @@ impl Info {
         let dir = base.join(&id[..16]);
         let settings = base.join(format!("{}.json", &id[..16]));
         let spec_path = dir.join("spec.json");
-        let guard = JobGuard {
+        let mut guard = JobGuard {
             paths: vec![dir.clone(), settings.clone()],
         };
         let io = |what: &str, e: std::io::Error| format!("sandbox {what}: {e}");
+        let srt_tmp = (os == Os::Linux).then(|| srt_tmp_dir(job.root, &id));
+        if let Some(t) = &srt_tmp {
+            create_private_dir(t).map_err(|e| io("srt tmp dir", e))?;
+            guard.paths.push(t.clone());
+        }
         create_private_dir(&base).map_err(|e| io("work dir", e))?;
         create_private_dir(&dir).map_err(|e| io("job dir", e))?;
         create_private_dir(&dir.join("tmp")).map_err(|e| io("job dir", e))?;
@@ -1598,6 +1615,7 @@ impl Info {
                 .map(|p| resolve_path(&p)),
             job_dir: job_dir.clone(),
             designed: vec![resolve_path(&job.root.join("worktrees"))],
+            srt_tmp: srt_tmp.as_deref().map(resolve_path),
             socket_hides: resolve_all(&socket_hides),
             domains,
             extra_allow_read: resolve_all(&SandboxConfig::expanded(
@@ -1634,6 +1652,9 @@ impl Info {
         write_private(&settings, policy.settings_json().to_string().as_bytes())
             .map_err(|e| io("settings", e))?;
         let mut env = launch.env;
+        if let Some(t) = &srt_tmp {
+            set_env(&mut env, "TMPDIR", t.clone().into_os_string(), os);
+        }
         if os == Os::Windows {
             with_exe_dir_first(&mut env, &exe);
         }
