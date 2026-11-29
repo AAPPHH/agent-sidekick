@@ -354,7 +354,7 @@ fn resolve_one(
     let pass_env = raw.pass_env.clone().unwrap_or_default();
     let sandbox_domains = raw.sandbox_domains.clone().unwrap_or_default();
     for d in &sandbox_domains {
-        if let Err(e) = crate::sandbox::check_domain(d) {
+        if let Err(e) = crate::sandbox::check_configured_domain(d) {
             errs.push(format!("sandbox_domains: {e}"));
         }
     }

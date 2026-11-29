@@ -50,6 +50,7 @@ pub struct SandboxLaunchArgs {
     #[arg(long)]
     pub probe: bool,
     pub spec: Option<std::path::PathBuf>,
+    pub write_probe: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -93,7 +94,9 @@ pub fn main() -> ExitCode {
         }
         Command::AskBridge(args) => run_async(crate::ask::run_bridge(&args.job, &args.socket)),
         Command::SandboxLaunch(args) => match (args.probe, args.spec) {
-            (true, canary) => crate::sandbox::probe_launcher(canary.as_deref()),
+            (true, canary) => {
+                crate::sandbox::probe_launcher(canary.as_deref(), args.write_probe.as_deref())
+            }
             (false, Some(spec)) => crate::sandbox::run_launcher(&spec),
             (false, None) => Err(anyhow::anyhow!("sandbox-launch needs a spec file")),
         },
