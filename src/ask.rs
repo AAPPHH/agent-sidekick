@@ -266,44 +266,137 @@ mod transport {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 mod transport {
     use super::*;
-    pub type Stream = tokio::net::TcpStream;
-    pub struct Listener(tokio::net::TcpListener, PathBuf);
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_PIPE_BUSY};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
-    pub fn bind(dir: &Path) -> Result<(Listener, String, String)> {
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        std_listener.set_nonblocking(true)?;
-        let port = std_listener.local_addr()?.port();
-        let job_dir = dir.join(&uuid::Uuid::new_v4().simple().to_string()[..16]);
-        std::fs::create_dir_all(&job_dir)?;
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        write_token(&job_dir, &token)?;
-        Ok((
-            Listener(
-                tokio::net::TcpListener::from_std(std_listener)?,
-                job_dir.clone(),
-            ),
-            format!("127.0.0.1:{port}|{}", job_dir.display()),
-            token,
-        ))
+    pub type Stream = NamedPipeServer;
+
+    const SDDL: &str = "D:(A;;GA;;;OW)(A;;GRGW;;;WD)";
+    const BUSY_RETRIES: u32 = 100;
+
+    struct Descriptor(*mut c_void);
+
+    unsafe impl Send for Descriptor {}
+    unsafe impl Sync for Descriptor {}
+
+    impl Descriptor {
+        fn from_sddl(sddl: &str) -> Result<Self> {
+            let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut raw,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || raw.is_null() {
+                bail!(
+                    "building the ask pipe security descriptor failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            Ok(Self(raw))
+        }
+    }
+
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    pub struct Listener {
+        name: String,
+        dir: PathBuf,
+        descriptor: Descriptor,
+        next: tokio::sync::Mutex<NamedPipeServer>,
     }
 
     impl Listener {
+        fn instance(&self, first: bool) -> std::io::Result<NamedPipeServer> {
+            Self::create(&self.name, &self.descriptor, first)
+        }
+
+        fn create(
+            name: &str,
+            descriptor: &Descriptor,
+            first: bool,
+        ) -> std::io::Result<NamedPipeServer> {
+            let mut attrs = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: 0,
+            };
+            let mut options = ServerOptions::new();
+            options
+                .first_pipe_instance(first)
+                .reject_remote_clients(true);
+            unsafe {
+                options.create_with_security_attributes_raw(
+                    name,
+                    (&mut attrs as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
+                )
+            }
+        }
+
         pub async fn accept(&self) -> std::io::Result<Stream> {
-            self.0.accept().await.map(|(s, _)| s)
+            let mut next = self.next.lock().await;
+            next.connect().await?;
+            let fresh = self.instance(false)?;
+            Ok(std::mem::replace(&mut *next, fresh))
         }
     }
 
     impl Drop for Listener {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.1);
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
-    pub async fn connect(endpoint: &str) -> std::io::Result<Stream> {
-        tokio::net::TcpStream::connect(endpoint.split_once('|').map_or(endpoint, |e| e.0)).await
+    pub fn bind(dir: &Path) -> Result<(Listener, String, String)> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let name = format!(r"\\.\pipe\agent-sidekick-ask-{}", &id[..16]);
+        let job_dir = dir.join(&uuid::Uuid::new_v4().simple().to_string()[..16]);
+        std::fs::create_dir_all(&job_dir)?;
+        let descriptor = Descriptor::from_sddl(SDDL)?;
+        let first = Listener::create(&name, &descriptor, true)?;
+        let listener = Listener {
+            name: name.clone(),
+            dir: job_dir.clone(),
+            descriptor,
+            next: tokio::sync::Mutex::new(first),
+        };
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        write_token(&job_dir, &token)?;
+        Ok((listener, format!("{name}|{}", job_dir.display()), token))
+    }
+
+    pub async fn connect(endpoint: &str) -> std::io::Result<NamedPipeClient> {
+        let name = endpoint.split_once('|').map_or(endpoint, |e| e.0);
+        let mut tries = 0;
+        loop {
+            match ClientOptions::new().open(name) {
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && tries < BUSY_RETRIES =>
+                {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     pub fn take_token(endpoint: &str) -> Result<String> {
@@ -841,6 +934,7 @@ mod tests {
             stdin: None,
             secrets: crate::redact::Secrets::none(),
             header: Vec::new(),
+            cwd: None,
         }
     }
 
