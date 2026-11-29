@@ -1032,6 +1032,11 @@ fn only_a_quick_bwrap_mount_failure_counts_as_a_lost_start_race() {
     let msg = "bwrap: Can't get type of source /w/.gitconfig: No such file or directory\n";
     assert!(lost_start_race(Some(1), msg, Duration::from_millis(400)));
     assert!(!lost_start_race(Some(2), msg, Duration::from_millis(400)));
+    assert_eq!(
+        lost_start_race(Some(16), "", Duration::from_secs(2)),
+        cfg!(windows)
+    );
+    assert!(!lost_start_race(Some(16), "output", Duration::from_secs(2)));
     assert!(!lost_start_race(Some(1), msg, Duration::from_secs(30)));
     assert!(!lost_start_race(
         Some(1),
