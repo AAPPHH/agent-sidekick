@@ -235,11 +235,15 @@ fn fixture() -> Fx {
         ],
     );
     let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let mut server = Server::start(
         &cfg,
         &[
             ("AGENT_SIDEKICK_DATA_DIR", data.to_str().unwrap()),
             ("CLAUDE_CONFIG_DIR", caller.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            ("USERPROFILE", home.to_str().unwrap()),
         ],
     );
     server.initialize();
@@ -931,7 +935,7 @@ fn common_info_exclude_and_every_worktrees_config_worktree_are_guarded() {
 #[test]
 fn steps_on_the_same_repo_run_strictly_one_at_a_time() {
     let mut fx = fixture();
-    let cfg = fx._dir.path().join("cfg");
+    let cfg = fx._dir.path().join("home");
     let (_res, text) = run(
         &mut fx,
         vec![
