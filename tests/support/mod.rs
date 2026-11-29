@@ -21,6 +21,7 @@ pub struct Server {
     next_id: u64,
     /// Responses that arrived while waiting for another request.
     stashed: HashMap<u64, Value>,
+    config_dir: PathBuf,
     _data: tempfile::TempDir,
 }
 
@@ -64,6 +65,7 @@ impl Server {
             lines,
             next_id: 1,
             stashed: HashMap::new(),
+            config_dir: config_dir.to_path_buf(),
             _data: data,
         }
     }
@@ -93,10 +95,12 @@ impl Server {
         let deadline = Instant::now() + within;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let line = self
-                .lines
-                .recv_timeout(left)
-                .unwrap_or_else(|_| panic!("no response to request {id} within {within:?}"));
+            let line = self.lines.recv_timeout(left).unwrap_or_else(|_| {
+                panic!(
+                    "no response to request {id} within {within:?}\n{}",
+                    self.diagnostics()
+                )
+            });
             let msg: Value = serde_json::from_str(&line)
                 .unwrap_or_else(|e| panic!("non-JSON line on stdout ({e}): {line}"));
             match msg.get("id").and_then(Value::as_u64) {
@@ -110,6 +114,27 @@ impl Server {
                 None => notifications.push(msg),
             }
         }
+    }
+
+    pub fn diagnostics(&self) -> String {
+        let logs = self.config_dir.join("logs");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&logs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        let mut out = String::new();
+        for f in files.iter().rev().take(4) {
+            let text = std::fs::read_to_string(f).unwrap_or_default();
+            let start = text.len().saturating_sub(2500);
+            let start = (start..text.len())
+                .find(|i| text.is_char_boundary(*i))
+                .unwrap_or(text.len());
+            out.push_str(&format!("--- {} ---\n{}\n", f.display(), &text[start..]));
+        }
+        out
     }
 
     pub fn cancel(&mut self, id: u64) {

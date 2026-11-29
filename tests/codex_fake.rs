@@ -64,7 +64,7 @@ fn fake_codex(dir: &Path) -> PathBuf {
          >\"%out%\\cwd.txt\" cd\n\
          >\"%out%\\iso.txt\" echo CODEX_HOME=%CODEX_HOME%\n\
          >>\"%out%\\iso.txt\" echo CODEX_SQLITE_HOME=%CODEX_SQLITE_HOME%\n\
-         if not exist \"%CODEX_HOME%\" exit /b 9\n\
+         if not exist \"%CODEX_HOME%\" (echo CODEX_HOME missing [%CODEX_HOME%] 1>&2 & dir \"%CODEX_HOME%\" 1>&2 & exit /b 9)\n\
          copy /y \"%CODEX_HOME%\\config.toml\" \"%out%\\config.toml\" >nul\n\
          type nul > \"%CODEX_HOME%\\written-by-fake-codex\"\n\
          if defined CODEX_API_KEY >\"%out%\\codex-key.txt\" echo yes\n\
