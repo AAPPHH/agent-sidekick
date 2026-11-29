@@ -9,47 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use support::{text_of, Server};
+use support::{command_backend, script, text_of, Server};
 
 /// Deadline for a single run (scripts finish in well under a second, or are killed after
 /// their `timeout_s`).
 const RUN_WITHIN: Duration = Duration::from_secs(60);
-
-/// Writes an executable script `name` with `unix` (sh) or `windows` (cmd) as its body.
-fn script(dir: &Path, name: &str, unix: &str, windows: &str) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = windows;
-        let path = dir.join(format!("{name}.sh"));
-        std::fs::write(&path, format!("#!/bin/sh\n{unix}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-    #[cfg(windows)]
-    {
-        let _ = unix;
-        let path = dir.join(format!("{name}.cmd"));
-        let body = windows.replace('\n', "\r\n");
-        std::fs::write(&path, format!("@echo off\r\n{body}\r\n")).unwrap();
-        path
-    }
-}
-
-/// `[backends.<name>]` for a command backend running `program`. Unix: the prompt is the
-/// single argument `{prompt}`; Windows (.cmd): the prompt goes via stdin.
-fn command_backend(name: &str, program: &Path, default: bool, extra: &str) -> String {
-    let program = program.to_string_lossy();
-    let invocation = if cfg!(windows) && program.ends_with(".cmd") {
-        format!("command = ['{program}']\nprompt_via_stdin = true\n")
-    } else {
-        format!("command = ['{program}', '{{prompt}}']\n")
-    };
-    format!(
-        "[backends.{name}]\ntype = \"command\"\ndescription = \"{name} test backend\"\n\
-         default = {default}\ncost = \"free\"\n{invocation}{extra}\n"
-    )
-}
 
 /// Script that prints `GOOD-RAN` and then the prompt it received: on Unix the argument
 /// count and the first argument, on Windows stdin.
