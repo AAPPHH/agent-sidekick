@@ -1026,3 +1026,17 @@ fn probe_launcher_demands_that_the_canary_is_hidden() {
         format!("{:?}", ExitCode::SUCCESS)
     );
 }
+
+#[test]
+fn only_a_quick_bwrap_mount_failure_counts_as_a_lost_start_race() {
+    let msg = "bwrap: Can't get type of source /w/.gitconfig: No such file or directory\n";
+    assert!(lost_start_race(Some(1), msg, Duration::from_millis(400)));
+    assert!(!lost_start_race(Some(2), msg, Duration::from_millis(400)));
+    assert!(!lost_start_race(Some(1), msg, Duration::from_secs(30)));
+    assert!(!lost_start_race(
+        Some(1),
+        "other failure",
+        Duration::from_millis(400)
+    ));
+    assert!(start_backoff(1) < start_backoff(3) + Duration::from_millis(255));
+}

@@ -498,18 +498,11 @@ async fn gold_applies_cleanly_because_the_worker_cannot_touch_the_repository() {
 
 #[tokio::test]
 async fn gold_key_on_foreign_endpoint_never_applies() {
-    if !support::require_sandbox() {
-        return;
-    }
-    let mut e = env(
-        "claude-opus-5-5",
-        true,
-        0,
-        "printf 'fn b() {}\\n' > src/b.rs\n",
-    );
+    let mut e = env("claude-opus-5-5", true, 0, &proposal(NEW_FILE));
+    unconfined(&mut e);
     let mut b = backend("claude-opus-5-5");
     b.kind = BackendKind::ClaudeEndpoint {
-        base_url: "http://anthropic.example/v1".into(),
+        base_url: "http://anthropic/v1".into(),
         api_key_env: None,
         auth: Default::default(),
         config_dir: PathBuf::from("/cfg"),
