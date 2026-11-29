@@ -228,7 +228,11 @@ impl Fixture {
 
     /// `[backends.oc]` running the fake with `canned` output and exit code.
     fn oc_backend(&self, default: bool, canned: &str, exit: u8) -> String {
-        let canned_path = self.dir.path().join(format!("canned-{}.jsonl", exit));
+        let canned_path = self
+            .dir
+            .path()
+            .join("bin")
+            .join(format!("canned-{}.jsonl", exit));
         std::fs::write(&canned_path, canned).unwrap();
         format!(
             "[backends.oc]\nharness = \"opencode\"\nprovider = \"openai-compatible\"\n\

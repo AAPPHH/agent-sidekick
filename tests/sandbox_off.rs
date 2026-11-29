@@ -150,8 +150,8 @@ fn launcher_runs_a_spec_and_deletes_it() {
         .unwrap();
     assert_eq!(out.status.code(), Some(7), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("from-stdin"), "{stdout}");
     if !cfg!(windows) {
+        assert!(stdout.contains("from-stdin"), "{stdout}");
         assert!(
             stdout.contains(&format!("T={}", job.join("tmp").display())),
             "{stdout}"

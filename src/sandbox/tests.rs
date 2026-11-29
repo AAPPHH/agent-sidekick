@@ -309,11 +309,13 @@ fn locate_order_and_errors() {
         std::fs::write(f, "").unwrap();
     }
     let on_path = || Some(pathp.clone());
-    let got =
-        |e: Option<&Path>, c: Option<&Path>| Srt::locate_with(e, c, &on_path).unwrap().program;
-    assert_eq!(got(Some(&envp), Some(&cfgp)), envp);
-    assert_eq!(got(None, Some(&cfgp)), cfgp);
-    assert_eq!(got(None, None), pathp);
+    if cfg!(unix) {
+        let got =
+            |e: Option<&Path>, c: Option<&Path>| Srt::locate_with(e, c, &on_path).unwrap().program;
+        assert_eq!(got(Some(&envp), Some(&cfgp)), envp);
+        assert_eq!(got(None, Some(&cfgp)), cfgp);
+        assert_eq!(got(None, None), pathp);
+    }
     let missing = dir.path().join("nope");
     let e = Srt::locate_with(Some(&missing), Some(&cfgp), &on_path).unwrap_err();
     assert!(e.contains(ENV_SRT) && e.contains("does not exist"), "{e}");
@@ -369,8 +371,9 @@ fn launcher_env_keeps_sandbox_values() {
     assert_eq!(val(&env, "GIT_CONFIG_COUNT"), Some("1"));
     assert_eq!(val(&env, "TOKEN"), Some("t"));
     assert_eq!(val(&env, "NODE_USE_ENV_PROXY"), Some("1"));
-    assert_eq!(val(&env, "TMPDIR"), Some("/d/job/tmp"));
-    assert_eq!(val(&env, "TEMP"), Some("/d/job/tmp"));
+    let tmp = Path::new("/d/job").join("tmp");
+    assert_eq!(val(&env, "TMPDIR"), tmp.to_str());
+    assert_eq!(val(&env, "TEMP"), tmp.to_str());
     assert_eq!(
         val(&env, "NO_PROXY"),
         Some("169.254.0.0/16,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16")
@@ -381,7 +384,10 @@ fn launcher_env_keeps_sandbox_values() {
 #[test]
 fn launcher_env_mac_and_windows() {
     let mac = merge_env(Vec::new(), Vec::new(), Path::new("/d/j"), Os::Mac, &[]);
-    assert_eq!(val(&mac, "GIT_CONFIG_GLOBAL"), Some("/d/j/gitconfig"));
+    assert_eq!(
+        val(&mac, "GIT_CONFIG_GLOBAL"),
+        Path::new("/d/j").join("gitconfig").to_str()
+    );
     let own = merge_env(
         Vec::new(),
         os_env(&[("GIT_CONFIG_GLOBAL", "/mine")]),
@@ -419,15 +425,16 @@ fn no_proxy_stripping() {
 
 #[test]
 fn config_validation() {
+    let abs = |s: &str| p(&format!("{}{s}", if cfg!(windows) { "C:" } else { "" }));
     let ok = SandboxConfig {
-        srt: Some(p("/x/srt")),
+        srt: Some(abs("/x/srt")),
         domains: vec![
             "a.example".into(),
             "*.b.example:443".into(),
             "[::1]:80".into(),
         ],
-        allow_read: vec![p("/opt"), p("~/tools")],
-        deny_read: vec![p("/srv")],
+        allow_read: vec![abs("/opt"), p("~/tools")],
+        deny_read: vec![abs("/srv")],
     };
     assert!(ok.validate().is_ok());
     let bad_domain = SandboxConfig {
@@ -546,6 +553,14 @@ fn guard_removes_job_files() {
     assert!(!job.exists() && !settings.exists());
 }
 
+fn spec_of(line: &str) -> String {
+    let quote = if cfg!(windows) { '"' } else { '\'' };
+    line.trim_end_matches(quote)
+        .rsplit_once(quote)
+        .map(|(_, s)| s.to_owned())
+        .unwrap()
+}
+
 fn fake_info() -> Info {
     Info {
         srt: Srt {
@@ -634,8 +649,10 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
     assert_eq!(wrapped.args[1], "-s");
     assert_eq!(wrapped.args[3], "-c");
     let line = wrapped.args[4].to_string_lossy().into_owned();
+    let quote = if cfg!(windows) { '"' } else { '\'' };
     assert!(
-        line.contains(" sandbox-launch '") && line.ends_with("spec.json'"),
+        line.contains(&format!(" sandbox-launch {quote}"))
+            && line.ends_with(&format!("spec.json{quote}")),
         "{line}"
     );
     assert!(wrapped
@@ -650,10 +667,7 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
     let write = settings["filesystem"]["allowWrite"].as_array().unwrap();
     assert!(!write.contains(&json!(resolve_path(&cwd))));
     assert!(write.contains(&json!(resolve_path(Path::new("/tmp/sk-codex-home")))));
-    let spec_path = line
-        .rsplit_once(" '")
-        .map(|(_, s)| s.trim_end_matches('\'').to_owned())
-        .unwrap();
+    let spec_path = spec_of(&line);
     let spec: Value = serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
     assert_eq!(spec["stdin"], json!("the prompt"));
     assert_eq!(spec["args"], json!(["hi"]));
@@ -911,12 +925,17 @@ fn read_only_backends_stay_read_only() {
 }
 
 #[test]
-fn stale_entries_are_swept() {
+fn staleness_rules() {
     let hour = Duration::from_secs(3600);
     assert!(!is_stale(None, hour));
     assert!(is_stale(None, Duration::from_secs(90_000)));
     assert!(is_stale(Some(Duration::from_secs(601)), hour));
     assert!(!is_stale(Some(Duration::from_secs(5)), hour));
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_entries_are_swept() {
     let work = tempfile::tempdir().unwrap();
     let base = work.path().join("sandbox");
     let old = |path: &Path, secs: u64| {
@@ -961,10 +980,7 @@ fn job_directories_are_private() {
         )
         .unwrap();
     let line = wrapped.args[4].to_string_lossy().into_owned();
-    let spec = line
-        .rsplit_once(" '")
-        .map(|(_, s)| PathBuf::from(s.trim_end_matches('\'')))
-        .unwrap();
+    let spec = PathBuf::from(spec_of(&line));
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&dir.path().join("sandbox")), 0o700);
     assert_eq!(mode(spec.parent().unwrap()), 0o700);
