@@ -1031,6 +1031,12 @@ fn probe_launcher_demands_that_the_canary_is_hidden() {
 fn only_a_quick_bwrap_mount_failure_counts_as_a_lost_start_race() {
     let msg = "bwrap: Can't get type of source /w/.gitconfig: No such file or directory\n";
     assert!(lost_start_race(Some(1), msg, Duration::from_millis(400)));
+    for other in [
+        "bwrap: Can't find source path /w/.gitconfig: No such file or directory\n",
+        "bwrap: Can't create file at /tmp/srt-mux-1-0.sock: Read-only file system\n",
+    ] {
+        assert!(lost_start_race(Some(1), other, Duration::from_millis(400)));
+    }
     assert!(!lost_start_race(Some(2), msg, Duration::from_millis(400)));
     assert_eq!(
         lost_start_race(Some(16), "", Duration::from_secs(2)),
