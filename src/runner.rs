@@ -132,6 +132,8 @@ pub struct Launch {
     /// Extra lines for the log header (without the leading `# `), e.g. backend name,
     /// prompt delivery, warnings. Redacted with `secrets` as well.
     pub header: Vec<String>,
+    /// Working directory of the spawned process; `None`: the request's `cwd`.
+    pub cwd: Option<PathBuf>,
 }
 
 /// [`Launch`] for `claude -p`: [`build_args`], prompt via stdin when needed (see
@@ -164,6 +166,7 @@ pub fn claude_launch(
         stdin,
         secrets,
         header,
+        cwd: None,
     }
 }
 
@@ -1242,13 +1245,14 @@ pub async fn run_launch_with(
         stdin: stdin_prompt,
         secrets,
         header: _,
+        cwd: spawn_cwd,
     } = launch;
 
     let mut cmd = Command::new(&program);
     cmd.args(&args)
         .env_clear()
         .envs(env)
-        .current_dir(&req.cwd)
+        .current_dir(spawn_cwd.as_ref().unwrap_or(&req.cwd))
         .stdin(if stdin_prompt.is_some() {
             Stdio::piped()
         } else {

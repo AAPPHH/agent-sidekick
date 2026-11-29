@@ -29,6 +29,15 @@ const SCAN_LIMIT: usize = 4096;
 #[cfg(unix)]
 const SCAN_INNER_LIMIT: usize = 256;
 const WIN_REJECTED: &str = "\"%^&!<>|";
+const WIN_NAME_REJECTED: &str = ",;=()";
+const LINUX_SERVICE_DIRS: [&str; 4] = [
+    "/var/snap/lxd",
+    "/var/lib/lxd",
+    "/var/lib/incus",
+    "/var/lib/docker",
+];
+const STALE_UNLAUNCHED: Duration = Duration::from_secs(600);
+const STALE_ANY: Duration = Duration::from_secs(86_400);
 const STATE_VARS: [&str; 7] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
@@ -64,6 +73,7 @@ const CHATGPT_DOMAINS: [&str; 4] = [
 ];
 const OPENROUTER_DOMAINS: [&str; 2] = ["openrouter.ai", "*.openrouter.ai"];
 const LOOPBACK_NO_PROXY: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+const LINK_LOCAL_NO_PROXY: [&str; 1] = ["169.254.0.0/16"];
 const PRIVATE_NO_PROXY: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,13 +116,65 @@ impl SandboxConfig {
     }
 }
 
+fn port_suffix(s: &str) -> Option<u16> {
+    let ok = !s.starts_with('0') && s.len() <= 5 && s.chars().all(|c| c.is_ascii_digit());
+    ok.then(|| s.parse::<u16>().ok())
+        .flatten()
+        .filter(|p| *p > 0)
+}
+
+fn split_pattern_port(pattern: &str) -> String {
+    if let Some(rest) = pattern.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return pattern.to_owned();
+        };
+        let inner = inner.split('%').next().unwrap_or(inner);
+        return match after {
+            "" => inner.to_owned(),
+            _ if after.starts_with(':') && port_suffix(&after[1..]).is_some() => inner.to_owned(),
+            _ => pattern.to_owned(),
+        };
+    }
+    match pattern.rfind(':') {
+        None => pattern.to_owned(),
+        Some(idx) if pattern.find(':') != Some(idx) => {
+            pattern.split('%').next().unwrap_or(pattern).to_owned()
+        }
+        Some(idx) => match port_suffix(&pattern[idx + 1..]) {
+            Some(_) => pattern[..idx].to_owned(),
+            None => pattern.to_owned(),
+        },
+    }
+}
+
+fn valid_host_pattern(val: &str) -> bool {
+    if val.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if val.contains("://") || val.contains('/') || val.contains(':') {
+        return false;
+    }
+    if val == "localhost" {
+        return true;
+    }
+    if let Some(domain) = val.strip_prefix("*.") {
+        return domain.contains('.')
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+            && domain.split('.').all(|p| !p.is_empty());
+    }
+    !val.contains('*') && val.contains('.') && !val.starts_with('.') && !val.ends_with('.')
+}
+
 pub fn check_domain(d: &str) -> Result<(), String> {
-    let ok = !d.is_empty()
-        && d.len() <= 260
-        && d.chars()
-            .all(|c| c.is_ascii_alphanumeric() || ".-*_:[]".contains(c));
-    ok.then_some(())
-        .ok_or_else(|| format!("`{d}` is not a host pattern (host, *.host or host:port)"))
+    let first = d.find(':');
+    let multi = first.is_some_and(|f| d[f + 1..].contains(':'));
+    let ok = (!multi || d.starts_with('[')) && valid_host_pattern(&split_pattern_port(d));
+    ok.then_some(()).ok_or_else(|| {
+        format!(
+            "`{d}` is not a valid domain entry (host, *.host with at least two labels, a bracketed IPv6 literal, optionally with :port 1-65535)"
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,6 +450,24 @@ pub fn probe_cached(cfg: &SandboxConfig) -> Status {
     status
 }
 
+struct ProbeFailure {
+    reason: String,
+    wants_loopback: bool,
+}
+
+impl ProbeFailure {
+    fn plain(reason: String) -> Self {
+        Self {
+            reason,
+            wants_loopback: false,
+        }
+    }
+}
+
+pub fn wants_loopback(os: Os, raw_stderr: &str) -> bool {
+    os == Os::Windows && raw_stderr.contains("allowLocalBinding")
+}
+
 fn try_probe(cfg: &SandboxConfig) -> Result<Info, String> {
     let srt = Srt::locate(cfg)?;
     let mut version_cmd = srt.command();
@@ -402,11 +482,11 @@ fn try_probe(cfg: &SandboxConfig) -> Result<Info, String> {
         loopback: false,
     };
     match info.run_probe(cfg) {
-        Err(e) if cfg!(windows) && e.contains("allowLocalBinding") => {
+        Err(f) if f.wants_loopback => {
             info.loopback = true;
-            info.run_probe(cfg)?;
+            info.run_probe(cfg).map_err(|f| f.reason)?;
         }
-        other => other?,
+        other => other.map_err(|f| f.reason)?,
     }
     Ok(info)
 }
@@ -497,6 +577,10 @@ pub fn run_gate(status: &Status, kind: HarnessKind) -> Result<Option<String>, St
     )))
 }
 
+pub fn job_writable(write_right: bool, backend: &Backend) -> bool {
+    write_right && !read_only_backend(backend)
+}
+
 pub fn read_only_backend(backend: &Backend) -> bool {
     matches!(
         backend.kind,
@@ -517,7 +601,7 @@ pub struct PolicyInput {
     pub own_dirs: Vec<PathBuf>,
     pub cwd: PathBuf,
     pub writable: bool,
-    pub git_common: Option<PathBuf>,
+    pub git_paths: Vec<PathBuf>,
     pub exe: Option<PathBuf>,
     pub program_dirs: Vec<PathBuf>,
     pub path_entries: Vec<PathBuf>,
@@ -525,6 +609,7 @@ pub struct PolicyInput {
     pub ask_dir: Option<PathBuf>,
     pub ask_socket: Option<PathBuf>,
     pub job_dir: PathBuf,
+    pub designed: Vec<PathBuf>,
     pub socket_hides: Vec<PathBuf>,
     pub domains: Vec<String>,
     pub extra_allow_read: Vec<PathBuf>,
@@ -553,50 +638,115 @@ fn dedup<T: PartialEq>(list: Vec<T>) -> Vec<T> {
     out
 }
 
+pub fn covers(os: Os, outer: &Path, inner: &Path) -> bool {
+    if os == Os::Windows {
+        let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        fold(inner).starts_with(fold(outer))
+    } else {
+        inner.starts_with(outer)
+    }
+}
+
+pub fn resolve_path(path: &Path) -> PathBuf {
+    let mut rest: Vec<OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    let mut base = loop {
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            break c;
+        }
+        match (cur.file_name().map(OsStr::to_owned), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                cur = parent.to_path_buf();
+            }
+            _ => break cur,
+        }
+    };
+    if cfg!(windows) {
+        let text = base.to_string_lossy().into_owned();
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            base = PathBuf::from(format!(r"\\{unc}"));
+        } else if let Some(plain) = text.strip_prefix(r"\\?\") {
+            base = PathBuf::from(plain);
+        }
+    }
+    base.extend(rest.iter().rev());
+    base
+}
+
 impl Policy {
-    pub fn compute(i: &PolicyInput) -> Self {
-        let outside_home = |p: &Path| i.home.as_deref().is_none_or(|h| !p.starts_with(h));
-        let covers_own = |p: &Path| i.own_dirs.iter().any(|d| d.starts_with(p));
+    fn check_open(i: &PolicyInput, path: &Path) -> Result<(), String> {
+        let c = |outer: &Path, inner: &Path| covers(i.os, outer, inner);
+        let why = if i.home.as_deref().is_some_and(|h| c(path, h)) {
+            Some("is or contains the home directory")
+        } else if i.own_dirs.iter().any(|d| c(path, d)) {
+            Some("is or contains the sidekick config or data directory")
+        } else if i.own_dirs.iter().any(|d| c(d, path))
+            && !i.designed.iter().any(|d| c(d, path))
+            && !i.state_dirs.iter().any(|d| c(d, path))
+            && !i.ask_dir.iter().any(|d| c(d, path))
+            && !c(&i.job_dir, path)
+        {
+            Some("lies inside the sidekick config or data directory")
+        } else {
+            None
+        };
+        match why {
+            Some(w) => Err(format!(
+                "refusing to open `{}` to the sandboxed job: it {w}; use another working directory or program location",
+                path.display()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub fn compute(i: &PolicyInput) -> Result<Self, String> {
+        let keep: Vec<&PathBuf> = [Some(&i.cwd), i.ask_dir.as_ref(), Some(&i.job_dir)]
+            .into_iter()
+            .flatten()
+            .collect();
         let mut deny: Vec<PathBuf> = i.home.iter().cloned().collect();
-        deny.extend(i.own_dirs.iter().filter(|d| outside_home(d)).cloned());
+        deny.extend(i.own_dirs.iter().cloned());
         if i.os == Os::Linux {
             deny.extend(["/run", "/var/run"].map(PathBuf::from));
-            deny.extend(i.socket_hides.iter().cloned());
+            deny.extend(
+                i.socket_hides
+                    .iter()
+                    .filter(|h| !keep.iter().any(|k| covers(i.os, h, k)))
+                    .cloned(),
+            );
         }
         deny.extend(i.extra_deny_read.iter().cloned());
-        let state: Vec<PathBuf> = i
-            .state_dirs
-            .iter()
-            .filter(|d| !covers_own(d))
-            .cloned()
-            .collect();
         let mut allow_read = vec![i.cwd.clone()];
-        allow_read.extend(i.git_common.iter().cloned());
+        allow_read.extend(i.git_paths.iter().cloned());
         allow_read.extend(i.exe.iter().cloned());
         allow_read.extend(i.program_dirs.iter().cloned());
+        allow_read.extend(i.state_dirs.iter().cloned());
+        allow_read.extend(i.ask_dir.iter().cloned());
+        allow_read.push(i.job_dir.clone());
+        allow_read.extend(i.extra_allow_read.iter().cloned());
+        for p in &allow_read {
+            Self::check_open(i, p)?;
+        }
         allow_read.extend(
             i.path_entries
                 .iter()
                 .filter(|p| {
                     i.home
                         .as_deref()
-                        .is_some_and(|h| p.starts_with(h) && p.as_path() != h)
-                        && !covers_own(p)
+                        .is_some_and(|h| covers(i.os, h, p) && p.as_path() != h)
+                        && Self::check_open(i, p).is_ok()
                 })
                 .cloned(),
         );
-        allow_read.extend(state.iter().cloned());
-        allow_read.extend(i.ask_dir.iter().cloned());
-        allow_read.push(i.job_dir.clone());
-        allow_read.extend(i.extra_allow_read.iter().cloned());
         let mut allow_write: Vec<PathBuf> = Vec::new();
         if i.writable {
             allow_write.push(i.cwd.clone());
         }
-        allow_write.extend(state);
+        allow_write.extend(i.state_dirs.iter().cloned());
         allow_write.extend(i.ask_dir.iter().cloned());
         allow_write.push(i.job_dir.clone());
-        Self {
+        Ok(Self {
             deny_read: dedup(deny),
             allow_read: dedup(allow_read),
             allow_write: dedup(allow_write),
@@ -608,14 +758,14 @@ impl Policy {
             },
             all_unix_sockets: i.os == Os::Linux,
             loopback: i.os == Os::Windows && i.loopback,
-        }
+        })
     }
 
     pub fn settings_json(&self) -> Value {
         let paths = |l: &[PathBuf]| -> Vec<String> {
             l.iter().map(|p| p.to_string_lossy().into_owned()).collect()
         };
-        let mut network = json!({ "allowedDomains": self.domains });
+        let mut network = json!({ "allowedDomains": self.domains, "deniedDomains": [] });
         if self.all_unix_sockets {
             network["allowAllUnixSockets"] = json!(true);
         }
@@ -669,13 +819,28 @@ pub fn state_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Vec<Path
     dedup(dirs)
 }
 
-pub fn linked_git_common(cwd: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(cwd.join(".git")).ok()?;
+pub fn git_paths(cwd: &Path) -> Vec<PathBuf> {
+    for dir in cwd.ancestors() {
+        let dot = dir.join(".git");
+        if dot.is_dir() {
+            return vec![dot];
+        }
+        if dot.is_file() {
+            let mut out = vec![dot.clone()];
+            out.extend(linked_git_common(dir, &dot));
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+fn linked_git_common(dir: &Path, dot_git: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dot_git).ok()?;
     let admin = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
     let admin = if admin.is_absolute() {
         admin
     } else {
-        cwd.join(admin)
+        dir.join(admin)
     };
     let worktrees = admin.parent()?;
     (worktrees.file_name()? == "worktrees")
@@ -793,6 +958,59 @@ pub fn backend_domains(backend: &Backend, cfg: &SandboxConfig) -> Vec<String> {
     dedup(domains)
 }
 
+fn special_address(ip: &IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_private()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+pub fn system_resolve(host: &str, port: u16) -> Vec<IpAddr> {
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+        .map(|a| a.map(|s| s.ip()).collect())
+        .unwrap_or_default()
+}
+
+pub fn resolved_specials(
+    backend: &Backend,
+    resolve: &dyn Fn(&str, u16) -> Vec<IpAddr>,
+) -> Vec<(IpAddr, u16)> {
+    let Some((host, port)) = base_url_of(backend).and_then(split_base_url) else {
+        return Vec::new();
+    };
+    if host == "localhost" || host.parse::<IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let ips: Vec<(IpAddr, u16)> = resolve(&host, port)
+        .into_iter()
+        .map(|ip| ip.to_canonical())
+        .filter(special_address)
+        .map(|ip| (ip, port))
+        .collect();
+    dedup(ips)
+}
+
+pub fn literal_entry(ip: &IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(_) => format!("{ip}:{port}"),
+        IpAddr::V6(_) => format!("[{ip}]:{port}"),
+    }
+}
+
 pub fn proxy_hosts(backend: &Backend) -> Vec<String> {
     base_url_of(backend)
         .and_then(split_base_url)
@@ -804,7 +1022,7 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub fn command_line(exe: &Path, arg: &str, os: Os) -> Result<String, String> {
+pub fn command_line(exe: &Path, args: &[&str], os: Os) -> Result<String, String> {
     if os == Os::Windows {
         let name = exe
             .file_name()
@@ -812,27 +1030,32 @@ pub fn command_line(exe: &Path, arg: &str, os: Os) -> Result<String, String> {
             .ok_or("the executable name is not valid UTF-8")?;
         if name
             .chars()
-            .any(|c| WIN_REJECTED.contains(c) || c.is_whitespace())
+            .any(|c| WIN_REJECTED.contains(c) || WIN_NAME_REJECTED.contains(c) || c.is_whitespace())
         {
             return Err(format!(
                 "the executable name `{name}` contains characters cmd.exe would interpret; rename the executable"
             ));
         }
-        if arg.chars().any(|c| WIN_REJECTED.contains(c)) {
-            return Err(format!(
-                "the path `{arg}` contains characters cmd.exe would interpret (one of {WIN_REJECTED}); use another data directory"
-            ));
+        let mut line = format!("{name} sandbox-launch");
+        for arg in args {
+            if arg.chars().any(|c| WIN_REJECTED.contains(c)) {
+                return Err(format!(
+                    "the path `{arg}` contains characters cmd.exe would interpret (one of {WIN_REJECTED}); use another data directory"
+                ));
+            }
+            line.push_str(&format!(" \"{arg}\""));
         }
-        return Ok(format!("{name} sandbox-launch \"{arg}\""));
+        return Ok(line);
     }
     let exe = exe
         .to_str()
         .ok_or("the executable path is not valid UTF-8")?;
-    Ok(format!(
-        "{} sandbox-launch {}",
-        sh_quote(exe),
-        sh_quote(arg)
-    ))
+    let mut line = format!("{} sandbox-launch", sh_quote(exe));
+    for arg in args {
+        line.push(' ');
+        line.push_str(&sh_quote(arg));
+    }
+    Ok(line)
 }
 
 fn env_name_eq(a: &OsStr, b: &OsStr, os: Os) -> bool {
@@ -871,6 +1094,10 @@ fn is_private_v4(host: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private())
 }
 
+fn is_link_local_v4(host: &str) -> bool {
+    host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_link_local())
+}
+
 pub fn strip_no_proxy(value: &str, hosts: &[String]) -> String {
     let mut dropped: Vec<&str> = Vec::new();
     if hosts.iter().any(|h| is_loopback_host(h)) {
@@ -878,6 +1105,9 @@ pub fn strip_no_proxy(value: &str, hosts: &[String]) -> String {
     }
     if hosts.iter().any(|h| is_private_v4(h)) {
         dropped.extend(PRIVATE_NO_PROXY);
+    }
+    if hosts.iter().any(|h| is_link_local_v4(h)) {
+        dropped.extend(LINK_LOCAL_NO_PROXY);
     }
     value
         .split(',')
@@ -991,7 +1221,11 @@ fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     1
 }
 
-pub fn print_probe_marker() -> anyhow::Result<ExitCode> {
+pub fn probe_launcher(canary: Option<&Path>) -> anyhow::Result<ExitCode> {
+    if canary.is_some_and(|c| std::fs::read(c).is_ok()) {
+        eprintln!("the sandbox does not hide files outside its policy");
+        return Ok(ExitCode::FAILURE);
+    }
     println!("{PROBE_MARKER}");
     Ok(ExitCode::SUCCESS)
 }
@@ -1018,6 +1252,37 @@ impl Drop for JobGuard {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+pub fn is_stale(unlaunched_age: Option<Duration>, age: Duration) -> bool {
+    age > STALE_ANY || unlaunched_age.is_some_and(|a| a > STALE_UNLAUNCHED)
+}
+
+pub fn sweep_stale(work: &Path) -> usize {
+    let base = work.join("sandbox");
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return 0;
+    };
+    let age_of = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let unlaunched = age_of(&path.join("spec.json"));
+        let Some(age) = age_of(&path) else {
+            continue;
+        };
+        if is_stale(unlaunched, age) {
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_file(&path);
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub struct JobSpec<'a> {
@@ -1056,6 +1321,19 @@ fn own_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+fn existing(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dedup(
+        dirs.into_iter()
+            .filter(|d| d.exists())
+            .map(|d| resolve_path(&d))
+            .collect(),
+    )
+}
+
+fn resolve_all(list: &[PathBuf]) -> Vec<PathBuf> {
+    list.iter().map(|p| resolve_path(p)).collect()
+}
+
 fn env_value<'a>(env: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsString> {
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
@@ -1075,52 +1353,73 @@ fn with_exe_dir_first(env: &mut Vec<(OsString, OsString)>, exe: &Path) {
 }
 
 impl Info {
-    fn run_probe(&self, cfg: &SandboxConfig) -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    fn run_probe(&self, cfg: &SandboxConfig) -> Result<(), ProbeFailure> {
+        let os = Os::current();
+        let fail = ProbeFailure::plain;
+        let exe = std::env::current_exe().map_err(|e| fail(format!("current exe: {e}")))?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let dir = std::env::temp_dir().join(format!("agent-sidekick-probe-{}", &id[..16]));
         let settings = dir.with_extension("json");
+        let data = crate::paths::data_dir().map_err(|e| fail(format!("data dir: {e}")))?;
+        let canary = data.join(format!("probe-{}.canary", &id[..16]));
         let _guard = JobGuard {
-            paths: vec![dir.clone(), settings.clone()],
+            paths: vec![dir.clone(), settings.clone(), canary.clone()],
         };
-        create_private_dir(&dir).map_err(|e| format!("probe dir: {e}"))?;
-        let home = crate::paths::home_dir().ok();
+        create_private_dir(&dir).map_err(|e| fail(format!("probe dir: {e}")))?;
+        std::fs::create_dir_all(&data).map_err(|e| fail(format!("probe canary dir: {e}")))?;
+        std::fs::write(&canary, "agent-sidekick-canary")
+            .map_err(|e| fail(format!("probe canary: {e}")))?;
+        let home = crate::paths::home_dir().ok().map(|h| resolve_path(&h));
+        let own: Vec<PathBuf> = existing(own_dirs());
+        let mut program_dirs = Vec::new();
+        if os == Os::Windows {
+            program_dirs.extend(exe.parent().map(resolve_path));
+        }
         let policy = Policy::compute(&PolicyInput {
+            os,
             home: home.clone(),
-            own_dirs: own_dirs(),
-            cwd: dir.clone(),
-            exe: Some(exe.clone()),
-            job_dir: dir.clone(),
-            extra_allow_read: SandboxConfig::expanded(&cfg.allow_read, home.as_deref()),
+            own_dirs: own,
+            cwd: resolve_path(&dir),
+            exe: Some(resolve_path(&exe)),
+            program_dirs,
+            job_dir: resolve_path(&dir),
+            extra_allow_read: resolve_all(&SandboxConfig::expanded(
+                &cfg.allow_read,
+                home.as_deref(),
+            )),
             loopback: self.loopback,
             ..PolicyInput::default()
-        });
-        let line = command_line(&exe, "--probe", Os::current())?;
+        })
+        .map_err(fail)?;
+        let line = command_line(&exe, &["--probe", &canary.to_string_lossy()], os).map_err(fail)?;
         write_private(&settings, policy.settings_json().to_string().as_bytes())
-            .map_err(|e| format!("probe settings: {e}"))?;
+            .map_err(|e| fail(format!("probe settings: {e}")))?;
         let mut cmd = self.srt.command();
         cmd.arg("-s").arg(&settings).arg("-c").arg(line);
-        if Os::current() == Os::Windows {
+        cmd.current_dir(&dir);
+        if os == Os::Windows {
             let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
             with_exe_dir_first(&mut env, &exe);
             cmd.env_clear().envs(env);
         }
-        let out = capture(cmd, PROBE_TIMEOUT)?;
+        let out = capture(cmd, PROBE_TIMEOUT).map_err(fail)?;
         if out.code == Some(0) && out.stdout.contains(PROBE_MARKER) {
-            Ok(())
+            return Ok(());
+        }
+        let why = if out.stderr.trim().is_empty() {
+            &out.stdout
         } else {
-            let why = if out.stderr.trim().is_empty() {
-                &out.stdout
-            } else {
-                &out.stderr
-            };
-            Err(format!(
+            &out.stderr
+        };
+        Err(ProbeFailure {
+            wants_loopback: wants_loopback(os, &out.stderr),
+            reason: format!(
                 "srt probe failed (exit {}): {}",
                 out.code
                     .map_or_else(|| "none".to_owned(), |c| c.to_string()),
                 excerpt(why)
-            ))
-        }
+            ),
+        })
     }
 
     pub fn wrap(
@@ -1128,6 +1427,16 @@ impl Info {
         launch: Launch,
         job: &JobSpec,
         cfg: &SandboxConfig,
+    ) -> Result<(Launch, JobGuard), String> {
+        self.wrap_with(launch, job, cfg, &system_resolve)
+    }
+
+    pub fn wrap_with(
+        &self,
+        launch: Launch,
+        job: &JobSpec,
+        cfg: &SandboxConfig,
+        resolve: &dyn Fn(&str, u16) -> Vec<IpAddr>,
     ) -> Result<(Launch, JobGuard), String> {
         let os = Os::current();
         let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
@@ -1140,9 +1449,11 @@ impl Info {
             paths: vec![dir.clone(), settings.clone()],
         };
         let io = |what: &str, e: std::io::Error| format!("sandbox {what}: {e}");
+        create_private_dir(&base).map_err(|e| io("work dir", e))?;
+        create_private_dir(&dir).map_err(|e| io("job dir", e))?;
         create_private_dir(&dir.join("tmp")).map_err(|e| io("job dir", e))?;
-        let line = command_line(&exe, &spec_path.to_string_lossy(), os)?;
-        let home = crate::paths::home_dir().ok();
+        let line = command_line(&exe, &[&spec_path.to_string_lossy()], os)?;
+        let home = crate::paths::home_dir().ok().map(|h| resolve_path(&h));
         let mut launch = launch;
         if job
             .backend
@@ -1163,35 +1474,71 @@ impl Info {
         let program = resolved.unwrap_or_else(|| launch.program.clone());
         let canonical = std::fs::canonicalize(&program).ok();
         let path_entries = env_value(&launch.env, "PATH")
-            .map(|p| std::env::split_paths(p).collect())
+            .map(|p| std::env::split_paths(p).collect::<Vec<_>>())
             .unwrap_or_default();
+        let mut program_dirs = program_dirs(&program, canonical.as_deref());
+        if os == Os::Windows {
+            program_dirs.extend(exe.parent().map(Path::to_path_buf));
+        }
+        let cwd = resolve_path(job.cwd);
+        let job_dir = resolve_path(&dir);
+        let specials = job
+            .backend
+            .map(|b| resolved_specials(b, resolve))
+            .unwrap_or_default();
+        let mut domains = job
+            .backend
+            .map(|b| backend_domains(b, cfg))
+            .unwrap_or_else(|| cfg.domains.clone());
+        domains.extend(specials.iter().map(|(ip, port)| literal_entry(ip, *port)));
+        for d in &domains {
+            check_domain(d).map_err(|e| {
+                format!("the sandbox cannot allow this backend's host: {e}; use a fully qualified name or an IP address in `base_url`")
+            })?;
+        }
+        let mut hosts = job.backend.map(proxy_hosts).unwrap_or_default();
+        hosts.extend(specials.iter().map(|(ip, _)| ip.to_string()));
+        let ask_dir = job.ask.and_then(AskWire::job_dir);
+        let mut socket_hides = if os == Os::Linux {
+            scan_sockets(&SCAN_ROOTS)
+        } else {
+            Vec::new()
+        };
+        if os == Os::Linux {
+            socket_hides.extend(
+                LINUX_SERVICE_DIRS
+                    .iter()
+                    .map(PathBuf::from)
+                    .filter(|d| d.exists()),
+            );
+        }
         let policy = Policy::compute(&PolicyInput {
             os,
             home: home.clone(),
-            own_dirs: own_dirs(),
-            cwd: job.cwd.to_path_buf(),
+            own_dirs: existing(own_dirs()),
+            cwd: cwd.clone(),
             writable: job.writable,
-            git_common: linked_git_common(job.cwd),
-            exe: Some(exe.clone()),
-            program_dirs: program_dirs(&program, canonical.as_deref()),
-            path_entries,
-            state_dirs: state,
-            ask_dir: job.ask.and_then(AskWire::job_dir),
-            ask_socket: job.ask.and_then(AskWire::unix_socket),
-            job_dir: dir.clone(),
-            socket_hides: if os == Os::Linux {
-                scan_sockets(&SCAN_ROOTS)
-            } else {
-                Vec::new()
-            },
-            domains: job
-                .backend
-                .map(|b| backend_domains(b, cfg))
-                .unwrap_or_else(|| cfg.domains.clone()),
-            extra_allow_read: SandboxConfig::expanded(&cfg.allow_read, home.as_deref()),
-            extra_deny_read: SandboxConfig::expanded(&cfg.deny_read, home.as_deref()),
+            git_paths: resolve_all(&git_paths(job.cwd)),
+            exe: Some(resolve_path(&exe)),
+            program_dirs: resolve_all(&program_dirs),
+            path_entries: resolve_all(&path_entries),
+            state_dirs: resolve_all(&state),
+            ask_dir: ask_dir.as_deref().map(resolve_path),
+            ask_socket: job
+                .ask
+                .and_then(AskWire::unix_socket)
+                .map(|p| resolve_path(&p)),
+            job_dir: job_dir.clone(),
+            designed: vec![resolve_path(&job.root.join("worktrees"))],
+            socket_hides: resolve_all(&socket_hides),
+            domains,
+            extra_allow_read: resolve_all(&SandboxConfig::expanded(
+                &cfg.allow_read,
+                home.as_deref(),
+            )),
+            extra_deny_read: resolve_all(&SandboxConfig::expanded(&cfg.deny_read, home.as_deref())),
             loopback: self.loopback,
-        });
+        })?;
         let spec = Spec {
             program: launch.program.clone(),
             args: launch
@@ -1211,7 +1558,7 @@ impl Info {
                 .collect(),
             cwd: job.cwd.to_path_buf(),
             stdin: launch.stdin.clone(),
-            proxy_hosts: job.backend.map(proxy_hosts).unwrap_or_default(),
+            proxy_hosts: hosts,
             dir: dir.clone(),
         };
         let spec_json = serde_json::to_vec(&spec).map_err(|e| io("spec", e.into()))?;
@@ -1247,6 +1594,7 @@ impl Info {
                 stdin: None,
                 secrets: launch.secrets,
                 header,
+                cwd: (os == Os::Windows).then_some(dir),
             },
             guard,
         ))

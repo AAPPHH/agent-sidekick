@@ -47,7 +47,7 @@ pub enum Command {
 
 #[derive(Debug, clap::Args)]
 pub struct SandboxLaunchArgs {
-    #[arg(long, conflicts_with = "spec")]
+    #[arg(long)]
     pub probe: bool,
     pub spec: Option<std::path::PathBuf>,
 }
@@ -92,9 +92,10 @@ pub fn main() -> ExitCode {
             commands::data::run(args)
         }
         Command::AskBridge(args) => run_async(crate::ask::run_bridge(&args.job, &args.socket)),
-        Command::SandboxLaunch(args) => match args.spec {
-            Some(spec) => crate::sandbox::run_launcher(&spec),
-            None => crate::sandbox::print_probe_marker(),
+        Command::SandboxLaunch(args) => match (args.probe, args.spec) {
+            (true, canary) => crate::sandbox::probe_launcher(canary.as_deref()),
+            (false, Some(spec)) => crate::sandbox::run_launcher(&spec),
+            (false, None) => Err(anyhow::anyhow!("sandbox-launch needs a spec file")),
         },
         Command::SandboxCheck => {
             let _guard = logging::init(logging::Mode::Cli);
