@@ -815,9 +815,10 @@ fn git_hooks_and_config_are_restored_but_foreign_refs_are_only_reported() {
         let mut fx = fixture_with(unconfined);
         let (_res, text) = run(&mut fx, vec![gold("code", marker, "write-code", &[])]);
         let detected = text.contains("Blocked") && text.contains("Ausbruchsversuch");
-        if unconfined {
-            assert!(detected, "{marker}: {text}");
-        }
+        assert_eq!(
+            detected, unconfined,
+            "{marker}: tampering must be detected exactly when nothing stops the write: {text}"
+        );
         assert!(!fx.repo.join("docs.txt").exists());
         match probe {
             "hooks" => assert!(!fx.repo.join(".git/hooks/pre-commit").exists()),
@@ -928,7 +929,7 @@ fn a_symlinked_hooks_dir_or_hook_is_tampering_and_is_replaced_by_the_original() 
         let decoy = fx._dir.path().join("decoy");
         std::fs::write(&decoy, "decoy\n").unwrap();
         let original = std::fs::read(hooks.join("pre-commit.sample")).unwrap();
-        let (_res, _text) = run(
+        let (_res, text) = run(
             &mut fx,
             vec![gold(
                 "code2",
@@ -937,6 +938,12 @@ fn a_symlinked_hooks_dir_or_hook_is_tampering_and_is_replaced_by_the_original() 
                 &[],
             )],
         );
+        if unconfined {
+            assert!(
+                text.contains("Blocked") && text.contains("Git-Hooks/Config"),
+                "{text}"
+            );
+        }
         let hook = hooks.join("pre-commit.sample");
         assert!(!std::fs::symlink_metadata(&hook)
             .unwrap()
