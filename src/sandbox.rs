@@ -61,16 +61,18 @@ pub struct SandboxConfig {
 impl SandboxConfig {
     pub fn validate(&self) -> Result<(), String> {
         for d in &self.domains {
-            check_domain(d).map_err(|e| format!("sandbox.domains: {e}"))?;
+            check_configured_domain(d).map_err(|e| format!("sandbox.domains: {e}"))?;
         }
         for (key, list) in [
             ("allow_read", &self.allow_read),
             ("deny_read", &self.deny_read),
         ] {
             for p in list {
-                if !(p.is_absolute() || p.starts_with("~")) {
+                if !(p.is_absolute() || p.starts_with("~"))
+                    || p.components().any(|c| c == std::path::Component::ParentDir)
+                {
                     return Err(format!(
-                        "sandbox.{key}: `{}` is not an absolute path",
+                        "sandbox.{key}: `{}` is not an absolute path without `..`",
                         p.display()
                     ));
                 }
@@ -306,7 +308,12 @@ pub struct Info {
 
 impl Info {
     pub fn describe(&self) -> String {
-        format!("srt {} ({})", self.version, Os::current().mechanism())
+        format!(
+            "srt {} ({}{})",
+            self.version,
+            Os::current().mechanism(),
+            if self.loopback { ", loopback open" } else { "" }
+        )
     }
 }
 
@@ -346,7 +353,7 @@ impl Status {
 static CACHE: Mutex<Option<(Instant, String, Status)>> = Mutex::new(None);
 
 pub fn probe_cached(cfg: &SandboxConfig, exe: Option<&Path>) -> Status {
-    let key = format!("{:?}|{:?}|{:?}", std::env::var_os(ENV_SRT), cfg.srt, exe);
+    let key = format!("{:?}|{:?}|{:?}", std::env::var_os(ENV_SRT), cfg, exe);
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -623,6 +630,21 @@ pub fn sweep_stale(work: &Path) -> usize {
             }
         }
     }
+    for root in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ours = name.strip_prefix("sk-").is_some_and(|h| {
+                matches!(h.len(), 8 | 16) && h.chars().all(|c| c.is_ascii_hexdigit())
+            });
+            if ours && age_of(&entry.path()).is_some_and(|a| a > STALE_ANY) {
+                let _ = std::fs::remove_dir_all(entry.path());
+                removed += 1;
+            }
+        }
+    }
     removed
 }
 
@@ -632,6 +654,7 @@ pub struct JobSpec<'a> {
     pub backend: Option<&'a Backend>,
     pub ask: Option<&'a AskWire>,
     pub root: &'a Path,
+    pub worktree: bool,
 }
 
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -643,6 +666,20 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     options.open(path)?.write_all(data)
+}
+
+fn create_exclusive_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
@@ -662,13 +699,23 @@ fn own_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-fn srt_tmp_dir(root: &Path, id: &str) -> PathBuf {
-    let own = root.join("s").join(&id[16..24]);
-    if own.as_os_str().len() + 36 <= 100 {
-        own
-    } else {
-        PathBuf::from("/tmp").join(format!("sk-{}", &id[16..24]))
+fn srt_tmp_dir(root: &Path) -> std::io::Result<PathBuf> {
+    let mut last = None;
+    for _ in 0..8 {
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let own = root.join("s").join(suffix);
+        let candidate = if own.as_os_str().len() + 36 <= 100 {
+            own
+        } else {
+            PathBuf::from("/tmp").join(format!("sk-{suffix}"))
+        };
+        match create_exclusive_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
     }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free srt tmp dir")))
 }
 
 fn existing(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -706,8 +753,14 @@ impl Info {
             .or_else(|| home.clone())
             .ok_or_else(|| fail("no directory for the probe canary".to_owned()))?;
         let canary = place.join(format!("probe-{}.canary", &id[..16]));
+        let write_target = place.join(format!("probe-{}.write", &id[..16]));
         let _guard = JobGuard {
-            paths: vec![dir.clone(), settings.clone(), canary.clone()],
+            paths: vec![
+                dir.clone(),
+                settings.clone(),
+                canary.clone(),
+                write_target.clone(),
+            ],
         };
         create_private_dir(&dir).map_err(|e| fail(format!("probe dir: {e}")))?;
         std::fs::write(&canary, "agent-sidekick-canary")
@@ -732,12 +785,24 @@ impl Info {
             ..PolicyInput::default()
         })
         .map_err(fail)?;
-        let line = command_line(&exe, &["--probe", &canary.to_string_lossy()], os).map_err(fail)?;
+        let line = command_line(
+            &exe,
+            &[
+                "--probe",
+                &canary.to_string_lossy(),
+                &write_target.to_string_lossy(),
+            ],
+            os,
+        )
+        .map_err(fail)?;
         write_private(&settings, policy.settings_json().to_string().as_bytes())
             .map_err(|e| fail(format!("probe settings: {e}")))?;
         let mut cmd = self.srt.command();
         cmd.arg("-s").arg(&settings).arg("-c").arg(line);
         cmd.current_dir(&dir);
+        if os == Os::Linux {
+            cmd.env("TMPDIR", &dir);
+        }
         if os == Os::Windows {
             let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
             with_exe_dir_first(&mut env, &exe);
@@ -745,6 +810,12 @@ impl Info {
         }
         let out = capture(cmd, PROBE_TIMEOUT).map_err(fail)?;
         if out.code == Some(0) && out.stdout.contains(PROBE_MARKER) {
+            if write_target.exists() {
+                return Err(fail(
+                    "srt probe failed: the sandbox does not confine writes (a file outside the allowed paths was created)"
+                        .to_owned(),
+                ));
+            }
             return Ok(());
         }
         let why = if out.stderr.trim().is_empty() {
@@ -790,13 +861,14 @@ impl Info {
             paths: vec![dir.clone(), settings.clone()],
         };
         let io = |what: &str, e: std::io::Error| format!("sandbox {what}: {e}");
-        let srt_tmp = (os == Os::Linux).then(|| srt_tmp_dir(job.root, &id));
+        let srt_tmp = (os == Os::Linux)
+            .then(|| srt_tmp_dir(job.root).map_err(|e| io("srt tmp dir", e)))
+            .transpose()?;
         if let Some(t) = &srt_tmp {
-            create_private_dir(t).map_err(|e| io("srt tmp dir", e))?;
             guard.paths.push(t.clone());
         }
         create_private_dir(&base).map_err(|e| io("work dir", e))?;
-        create_private_dir(&dir).map_err(|e| io("job dir", e))?;
+        create_exclusive_dir(&dir).map_err(|e| io("job dir", e))?;
         create_private_dir(&dir.join("tmp")).map_err(|e| io("job dir", e))?;
         let line = command_line(&exe, &[&spec_path.to_string_lossy()], os)?;
         let raw_home = crate::paths::home_dir().ok();
@@ -808,7 +880,8 @@ impl Info {
         {
             crate::harness::codex::outer_sandbox(&mut launch);
         }
-        let state = state_dirs(&launch.env, raw_home.as_deref());
+        let state = state_dirs(job.backend);
+        let exec_locations = exec_locations(job.backend);
         for d in &state {
             let _ = std::fs::create_dir_all(d);
         }
@@ -846,17 +919,24 @@ impl Info {
         let mut hosts = job.backend.map(proxy_hosts).unwrap_or_default();
         hosts.extend(specials.iter().map(|(ip, _)| ip.to_string()));
         let ask_dir = job.ask.and_then(AskWire::job_dir);
-        let mut socket_hides = if os == Os::Linux {
-            scan_sockets(&SCAN_ROOTS)
+        let hides: Vec<PathBuf> = if os == Os::Linux {
+            LINUX_SERVICE_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .filter(|d| d.exists())
+                .collect()
         } else {
             Vec::new()
         };
+        let mut protect: Vec<PathBuf> = vec![exe.clone(), program.clone()];
+        protect.extend(canonical.iter().cloned());
+        protect.extend(node_modules_root(canonical.as_deref()));
         if os == Os::Linux {
-            socket_hides.extend(
-                LINUX_SERVICE_DIRS
-                    .iter()
+            protect.extend(
+                ["/tmp/claude", "/private/tmp/claude"]
                     .map(PathBuf::from)
-                    .filter(|d| d.exists()),
+                    .into_iter()
+                    .filter(|p| p.exists()),
             );
         }
         let policy = Policy::compute(&PolicyInput {
@@ -876,9 +956,15 @@ impl Info {
                 .and_then(AskWire::unix_socket)
                 .map(|p| resolve_path(&p)),
             job_dir: job_dir.clone(),
-            designed: vec![resolve_path(&job.root.join("worktrees"))],
+            designed: if job.worktree {
+                vec![cwd.clone()]
+            } else {
+                Vec::new()
+            },
             srt_tmp: srt_tmp.as_deref().map(resolve_path),
-            socket_hides: resolve_all(&socket_hides),
+            hides: resolve_all(&hides),
+            deny_write: resolve_all(&exec_locations),
+            protect: resolve_all(&protect),
             domains,
             extra_allow_read: resolve_all(&SandboxConfig::expanded(
                 &cfg.allow_read,
@@ -959,3 +1045,5 @@ pub use policy::*;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_more;

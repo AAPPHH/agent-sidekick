@@ -2451,6 +2451,7 @@ impl SidekickServer {
                                     backend: Some(backend),
                                     ask: None,
                                     root,
+                                    worktree: false,
                                 },
                                 sandbox.config(),
                             )

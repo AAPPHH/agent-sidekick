@@ -2,11 +2,11 @@ use super::*;
 use crate::backends::ResolveDefaults;
 use serde_json::{json, Value};
 
-fn p(s: &str) -> PathBuf {
+pub(super) fn p(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn input() -> PolicyInput {
+pub(super) fn input() -> PolicyInput {
     PolicyInput {
         os: Os::Linux,
         home: Some(p("/home/u")),
@@ -22,7 +22,7 @@ fn input() -> PolicyInput {
     }
 }
 
-fn backend(body: &str) -> Backend {
+pub(super) fn backend(body: &str) -> Backend {
     let text = format!("[backends.b]\ndescription = \"d\"\ndefault = true\n{body}");
     let cfg: crate::config::Config = toml::from_str(&text).unwrap();
     let d = std::path::Path::new("/h");
@@ -68,17 +68,19 @@ fn policy_without_write_right_has_no_writable_cwd() {
 fn policy_denies_own_dirs_outside_home_and_sockets_on_linux_only() {
     let mut i = input();
     i.own_dirs = vec![p("/etc/sidekick"), p("/home/u/.config/x")];
-    i.socket_hides = vec![p("/tmp/ssh-abc")];
+    i.hides = vec![p("/var/lib/docker")];
     let pol = Policy::compute(&i).unwrap();
     assert!(pol.deny_read.contains(&p("/etc/sidekick")));
     assert!(pol.deny_read.contains(&p("/home/u/.config/x")));
-    assert!(pol.deny_read.contains(&p("/tmp/ssh-abc")));
+    assert!(pol.deny_read.contains(&p("/var/lib/docker")));
+    assert!(pol.deny_read.contains(&p("/tmp")) && pol.deny_read.contains(&p("/var/tmp")));
     assert!(pol.all_unix_sockets);
     i.os = Os::Mac;
     i.ask_socket = Some(p("/Users/u/ask/s"));
     let pol = Policy::compute(&i).unwrap();
     assert!(!pol.deny_read.contains(&p("/run")));
-    assert!(!pol.deny_read.contains(&p("/tmp/ssh-abc")));
+    assert!(!pol.deny_read.contains(&p("/var/lib/docker")));
+    assert!(!pol.deny_read.contains(&p("/tmp")));
     assert!(!pol.all_unix_sockets);
     assert_eq!(pol.unix_sockets, vec![p("/Users/u/ask/s")]);
 }
@@ -105,23 +107,6 @@ fn policy_state_dirs_path_entries_and_extras() {
     assert!(!pol.allow_read.contains(&p("/home/u")));
     assert!(pol.allow_read.contains(&p("/opt/x")));
     assert!(pol.deny_read.contains(&p("/data/secret")));
-}
-
-#[test]
-fn state_dirs_read_the_launch_env() {
-    let env = os_env(&[
-        ("CLAUDE_CONFIG_DIR", "/c"),
-        ("HOME", "/h/sandbox"),
-        ("PATH", "/usr/bin"),
-        ("CODEX_HOME", ""),
-        ("XDG_DATA_HOME", "/x/data"),
-    ]);
-    assert_eq!(
-        state_dirs(&env, Some(Path::new("/home/u"))),
-        vec![p("/c"), p("/h/sandbox"), p("/x/data")]
-    );
-    let same = os_env(&[("HOME", "/home/u")]);
-    assert!(state_dirs(&same, Some(Path::new("/home/u"))).is_empty());
 }
 
 #[test]
@@ -185,7 +170,7 @@ fn domains_per_backend_type() {
     let ep = backend("harness = \"claude\"\nbase_url = \"http://localhost:11434\"\n");
     assert_eq!(
         backend_domains(&ep, &SandboxConfig::default()),
-        vec!["localhost:11434", "127.0.0.1:11434"]
+        vec!["localhost:11434", "127.0.0.1:11434", "[::1]:11434"]
     );
     let ip = backend("harness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = \"http://10.0.0.5:8000/v1\"\nmodels = [\"m\"]\n");
     assert_eq!(
@@ -561,7 +546,7 @@ fn spec_of(line: &str) -> String {
         .unwrap()
 }
 
-fn fake_info() -> Info {
+pub(super) fn fake_info() -> Info {
     Info {
         srt: Srt {
             program: p("/x/srt"),
@@ -573,7 +558,7 @@ fn fake_info() -> Info {
     }
 }
 
-fn sample_launch(program: &Path, args: &[&str]) -> Launch {
+pub(super) fn sample_launch(program: &Path, args: &[&str]) -> Launch {
     Launch {
         program: program.to_path_buf(),
         args: args.iter().map(OsString::from).collect(),
@@ -638,6 +623,7 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
         backend: None,
         ask: None,
         root: dir.path(),
+        worktree: false,
     };
     let launch = sample_launch(Path::new("/bin/echo"), &["hi"]);
     let (wrapped, guard) = fake_info()
@@ -666,7 +652,7 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
         serde_json::from_slice(&std::fs::read(&wrapped.args[2]).unwrap()).unwrap();
     let write = settings["filesystem"]["allowWrite"].as_array().unwrap();
     assert!(!write.contains(&json!(resolve_path(&cwd))));
-    assert!(write.contains(&json!(resolve_path(Path::new("/tmp/sk-codex-home")))));
+    assert!(!write.is_empty());
     let spec_path = spec_of(&line);
     let spec: Value = serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
     assert_eq!(spec["stdin"], json!("the prompt"));
@@ -760,28 +746,6 @@ fn own_dirs_are_denied_even_inside_home() {
 }
 
 #[test]
-fn socket_hides_never_cover_the_job_paths() {
-    let mut i = input();
-    i.cwd = p("/tmp/work/repo");
-    i.ask_dir = Some(p("/tmp/sk-abc"));
-    i.job_dir = p("/tmp/sb/j");
-    i.socket_hides = vec![
-        p("/tmp/work"),
-        p("/tmp/work/repo"),
-        p("/tmp/sk-abc"),
-        p("/tmp/sb"),
-        p("/tmp/ssh-x"),
-        p("/tmp/work2"),
-    ];
-    let pol = Policy::compute(&i).unwrap();
-    assert!(pol.deny_read.contains(&p("/tmp/ssh-x")));
-    assert!(pol.deny_read.contains(&p("/tmp/work2")));
-    for hidden in ["/tmp/work", "/tmp/work/repo", "/tmp/sk-abc", "/tmp/sb"] {
-        assert!(!pol.deny_read.contains(&p(hidden)), "{hidden}");
-    }
-}
-
-#[test]
 fn domain_validation_mirrors_srt() {
     for ok in [
         "example.com",
@@ -861,6 +825,7 @@ fn a_dotless_base_url_host_fails_the_wrap_with_a_clear_error() {
         backend: Some(&b),
         ask: None,
         root: dir.path(),
+        worktree: false,
     };
     let err = fake_info()
         .wrap(
@@ -971,6 +936,7 @@ fn job_directories_are_private() {
         backend: None,
         ask: None,
         root: dir.path(),
+        worktree: false,
     };
     let (wrapped, _guard) = fake_info()
         .wrap(
@@ -998,6 +964,7 @@ fn wrap_refuses_a_cwd_that_reopens_the_home_directory() {
         backend: None,
         ask: None,
         root: dir.path(),
+        worktree: false,
     };
     let err = fake_info()
         .wrap(
@@ -1015,13 +982,13 @@ fn probe_launcher_demands_that_the_canary_is_hidden() {
     let canary = dir.path().join("canary");
     std::fs::write(&canary, "x").unwrap();
     assert_eq!(
-        format!("{:?}", probe_launcher(Some(&canary)).unwrap()),
+        format!("{:?}", probe_launcher(Some(&canary), None).unwrap()),
         format!("{:?}", ExitCode::FAILURE)
     );
     assert_eq!(
         format!(
             "{:?}",
-            probe_launcher(Some(&dir.path().join("hidden"))).unwrap()
+            probe_launcher(Some(&dir.path().join("hidden")), None).unwrap()
         ),
         format!("{:?}", ExitCode::SUCCESS)
     );

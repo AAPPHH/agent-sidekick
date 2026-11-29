@@ -180,10 +180,16 @@ pub(crate) fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     1
 }
 
-pub fn probe_launcher(canary: Option<&Path>) -> anyhow::Result<ExitCode> {
+pub fn probe_launcher(
+    canary: Option<&Path>,
+    write_target: Option<&Path>,
+) -> anyhow::Result<ExitCode> {
     if canary.is_some_and(|c| std::fs::read(c).is_ok()) {
         eprintln!("the sandbox does not hide files outside its policy");
         return Ok(ExitCode::FAILURE);
+    }
+    if let Some(t) = write_target {
+        let _ = std::fs::write(t, "agent-sidekick-probe");
     }
     println!("{PROBE_MARKER}");
     Ok(ExitCode::SUCCESS)

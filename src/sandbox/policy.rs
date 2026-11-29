@@ -6,29 +6,13 @@ use serde_json::{json, Value};
 
 use super::*;
 
-pub(crate) const SCAN_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
-
-#[cfg(unix)]
-pub(crate) const SCAN_LIMIT: usize = 4096;
-
-#[cfg(unix)]
-pub(crate) const SCAN_INNER_LIMIT: usize = 256;
+pub(crate) const TMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
 
 pub(crate) const LINUX_SERVICE_DIRS: [&str; 4] = [
     "/var/snap/lxd",
     "/var/lib/lxd",
     "/var/lib/incus",
     "/var/lib/docker",
-];
-
-pub(crate) const STATE_VARS: [&str; 7] = [
-    "CLAUDE_CONFIG_DIR",
-    "CODEX_HOME",
-    "CODEX_SQLITE_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
 ];
 
 pub(crate) const ANTHROPIC_DOMAINS: [&str; 5] = [
@@ -132,7 +116,9 @@ pub struct PolicyInput {
     pub job_dir: PathBuf,
     pub designed: Vec<PathBuf>,
     pub srt_tmp: Option<PathBuf>,
-    pub socket_hides: Vec<PathBuf>,
+    pub hides: Vec<PathBuf>,
+    pub deny_write: Vec<PathBuf>,
+    pub protect: Vec<PathBuf>,
     pub domains: Vec<String>,
     pub extra_allow_read: Vec<PathBuf>,
     pub extra_deny_read: Vec<PathBuf>,
@@ -144,6 +130,7 @@ pub struct Policy {
     pub deny_read: Vec<PathBuf>,
     pub allow_read: Vec<PathBuf>,
     pub allow_write: Vec<PathBuf>,
+    pub deny_write: Vec<PathBuf>,
     pub domains: Vec<String>,
     pub unix_sockets: Vec<PathBuf>,
     pub all_unix_sockets: bool,
@@ -160,8 +147,27 @@ pub(crate) fn dedup<T: PartialEq>(list: Vec<T>) -> Vec<T> {
     out
 }
 
+pub fn fold_lexical(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
 pub fn covers(os: Os, outer: &Path, inner: &Path) -> bool {
-    if os == Os::Windows {
+    if os != Os::Linux {
         let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
         fold(inner).starts_with(fold(outer))
     } else {
@@ -201,6 +207,8 @@ impl Policy {
         let c = |outer: &Path, inner: &Path| covers(i.os, outer, inner);
         let why = if i.home.as_deref().is_some_and(|h| c(path, h)) {
             Some("is or contains the home directory")
+        } else if i.os == Os::Linux && TMP_ROOTS.iter().any(|t| c(path, Path::new(t))) {
+            Some("is or contains a shared temp directory")
         } else if i.own_dirs.iter().any(|d| c(path, d)) {
             Some("is or contains the sidekick config or data directory")
         } else if i.own_dirs.iter().any(|d| c(d, path))
@@ -223,45 +231,49 @@ impl Policy {
         }
     }
 
+    fn folded(path: &Path) -> Result<PathBuf, String> {
+        fold_lexical(path).ok_or_else(|| {
+            format!(
+                "refusing to open `{}` to the sandboxed job: the path is relative or leaves the root with `..`",
+                path.display()
+            )
+        })
+    }
+
     pub fn compute(i: &PolicyInput) -> Result<Self, String> {
-        let keep: Vec<&PathBuf> = [Some(&i.cwd), i.ask_dir.as_ref(), Some(&i.job_dir)]
-            .into_iter()
-            .flatten()
-            .collect();
         let mut deny: Vec<PathBuf> = i.home.iter().cloned().collect();
         deny.extend(i.own_dirs.iter().cloned());
         if i.os == Os::Linux {
             deny.extend(["/run", "/var/run"].map(PathBuf::from));
-            deny.extend(
-                i.socket_hides
-                    .iter()
-                    .filter(|h| !keep.iter().any(|k| covers(i.os, h, k)))
-                    .cloned(),
-            );
+            deny.extend(TMP_ROOTS.map(PathBuf::from));
+            deny.extend(i.hides.iter().cloned());
         }
         deny.extend(i.extra_deny_read.iter().cloned());
-        let mut allow_read = vec![i.cwd.clone()];
-        allow_read.extend(i.git_paths.iter().cloned());
-        allow_read.extend(i.exe.iter().cloned());
-        allow_read.extend(i.program_dirs.iter().cloned());
-        allow_read.extend(i.state_dirs.iter().cloned());
-        allow_read.extend(i.ask_dir.iter().cloned());
-        allow_read.extend(i.srt_tmp.iter().cloned());
-        allow_read.push(i.job_dir.clone());
-        allow_read.extend(i.extra_allow_read.iter().cloned());
-        for p in &allow_read {
-            Self::check_open(i, p)?;
+        let mut wanted = vec![i.cwd.clone()];
+        wanted.extend(i.git_paths.iter().cloned());
+        wanted.extend(i.exe.iter().cloned());
+        wanted.extend(i.program_dirs.iter().cloned());
+        wanted.extend(i.state_dirs.iter().cloned());
+        wanted.extend(i.ask_dir.iter().cloned());
+        wanted.extend(i.srt_tmp.iter().cloned());
+        wanted.push(i.job_dir.clone());
+        wanted.extend(i.extra_allow_read.iter().cloned());
+        let mut allow_read = Vec::new();
+        for p in &wanted {
+            let p = Self::folded(p)?;
+            Self::check_open(i, &p)?;
+            allow_read.push(p);
         }
         allow_read.extend(
             i.path_entries
                 .iter()
+                .filter_map(|p| fold_lexical(p))
                 .filter(|p| {
                     i.home
                         .as_deref()
                         .is_some_and(|h| covers(i.os, h, p) && p.as_path() != h)
                         && Self::check_open(i, p).is_ok()
-                })
-                .cloned(),
+                }),
         );
         let mut allow_write: Vec<PathBuf> = Vec::new();
         if i.writable {
@@ -270,10 +282,18 @@ impl Policy {
         allow_write.extend(i.state_dirs.iter().cloned());
         allow_write.extend(i.ask_dir.iter().cloned());
         allow_write.push(i.job_dir.clone());
+        let mut deny_write: Vec<PathBuf> = i.deny_write.clone();
+        deny_write.extend(
+            i.protect
+                .iter()
+                .filter(|p| allow_write.iter().any(|w| covers(i.os, w, p)))
+                .cloned(),
+        );
         Ok(Self {
             deny_read: dedup(deny),
             allow_read: dedup(allow_read),
             allow_write: dedup(allow_write),
+            deny_write: dedup(deny_write),
             domains: dedup(i.domains.clone()),
             unix_sockets: if i.os == Os::Mac {
                 i.ask_socket.iter().cloned().collect()
@@ -305,7 +325,7 @@ impl Policy {
                 "denyRead": paths(&self.deny_read),
                 "allowRead": paths(&self.allow_read),
                 "allowWrite": paths(&self.allow_write),
-                "denyWrite": [],
+                "denyWrite": paths(&self.deny_write),
             }
         })
     }
@@ -329,18 +349,81 @@ pub fn program_dirs(program: &Path, canonical: Option<&Path>) -> Vec<PathBuf> {
     dedup(dirs)
 }
 
-pub fn state_dirs(env: &[(OsString, OsString)], home: Option<&Path>) -> Vec<PathBuf> {
-    let dirs = env
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .filter(|(k, v)| {
-            let name = k.to_string_lossy();
-            STATE_VARS.iter().any(|s| name.eq_ignore_ascii_case(s))
-                || (name.eq_ignore_ascii_case("HOME") && Some(Path::new(v)) != home)
-        })
-        .map(|(_, v)| PathBuf::from(v))
-        .collect();
-    dedup(dirs)
+pub fn node_modules_root(canonical: Option<&Path>) -> Option<PathBuf> {
+    canonical.and_then(|c| {
+        c.ancestors()
+            .filter(|a| a.file_name().is_some_and(|n| n == "node_modules"))
+            .last()
+            .map(Path::to_path_buf)
+    })
+}
+
+pub fn state_dirs(backend: Option<&Backend>) -> Vec<PathBuf> {
+    let Some(b) = backend else {
+        return Vec::new();
+    };
+    match &b.kind {
+        BackendKind::ClaudeOauth { config_dir, .. }
+        | BackendKind::ClaudeEndpoint { config_dir, .. } => vec![config_dir.clone()],
+        BackendKind::Codex { base_dir, .. } => vec![base_dir.clone()],
+        BackendKind::OpenCode { base_dir, .. } => {
+            let d = crate::harness::opencode::Dirs::new(base_dir);
+            vec![d.home, d.config, d.data, d.state, d.cache]
+        }
+        BackendKind::Command { .. } => Vec::new(),
+    }
+}
+
+pub fn exec_locations(backend: Option<&Backend>) -> Vec<PathBuf> {
+    let Some(b) = backend else {
+        return Vec::new();
+    };
+    let at = |base: &Path, names: &[&str]| -> Vec<PathBuf> {
+        names.iter().map(|n| base.join(n)).collect()
+    };
+    let all = match &b.kind {
+        BackendKind::ClaudeOauth { config_dir, .. }
+        | BackendKind::ClaudeEndpoint { config_dir, .. } => at(
+            config_dir,
+            &[
+                "settings.json",
+                "settings.local.json",
+                "plugins",
+                "hooks",
+                "commands",
+                "agents",
+                "skills",
+            ],
+        ),
+        BackendKind::Codex { base_dir, .. } => at(
+            base_dir,
+            &["config.toml", "hooks", "plugins", "skills", "prompts"],
+        ),
+        BackendKind::OpenCode { base_dir, .. } => {
+            let d = crate::harness::opencode::Dirs::new(base_dir);
+            let mut v = at(
+                &d.config.join("opencode"),
+                &[
+                    "opencode.json",
+                    "opencode.jsonc",
+                    "plugin",
+                    "plugins",
+                    "command",
+                    "commands",
+                    "agent",
+                    "agents",
+                    "tool",
+                    "tools",
+                    "mode",
+                    "modes",
+                ],
+            );
+            v.push(d.home.join(".opencode"));
+            v
+        }
+        BackendKind::Command { .. } => Vec::new(),
+    };
+    all.into_iter().filter(|p| p.exists()).collect()
 }
 
 pub fn git_paths(cwd: &Path) -> Vec<PathBuf> {
@@ -370,45 +453,6 @@ pub(crate) fn linked_git_common(dir: &Path, dot_git: &Path) -> Option<PathBuf> {
     (worktrees.file_name()? == "worktrees")
         .then(|| worktrees.parent().map(Path::to_path_buf))
         .flatten()
-}
-
-#[cfg(unix)]
-pub fn scan_sockets(roots: &[&str]) -> Vec<PathBuf> {
-    use std::os::unix::fs::FileTypeExt;
-    let mut hides = Vec::new();
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(root) else {
-            continue;
-        };
-        for entry in entries.flatten().take(SCAN_LIMIT) {
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_socket() {
-                hides.push(path);
-            } else if kind.is_dir() {
-                match std::fs::read_dir(&path) {
-                    Err(_) => hides.push(path),
-                    Ok(inner) => {
-                        if inner
-                            .flatten()
-                            .take(SCAN_INNER_LIMIT)
-                            .any(|e| e.file_type().is_ok_and(|t| t.is_socket()))
-                        {
-                            hides.push(path);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    hides
-}
-
-#[cfg(not(unix))]
-pub fn scan_sockets(_roots: &[&str]) -> Vec<PathBuf> {
-    Vec::new()
 }
 
 pub fn split_base_url(url: &str) -> Option<(String, u16)> {
@@ -442,8 +486,13 @@ pub fn base_url_entries(url: &str) -> Vec<String> {
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(_)) => vec![format!("{host}:{port}")],
         Ok(IpAddr::V6(_)) => vec![format!("[{host}]:{port}")],
-        Err(_) if host == "localhost" => {
-            vec![format!("localhost:{port}"), format!("127.0.0.1:{port}")]
+        Err(_) if is_loopback_name(&host) => {
+            let name = host.trim_end_matches('.');
+            vec![
+                format!("{name}:{port}"),
+                format!("127.0.0.1:{port}"),
+                format!("[::1]:{port}"),
+            ]
         }
         Err(_) => vec![host],
     }
@@ -516,13 +565,13 @@ pub fn resolved_specials(
     let Some((host, port)) = base_url_of(backend).and_then(split_base_url) else {
         return Vec::new();
     };
-    if host == "localhost" || host.parse::<IpAddr>().is_ok() {
+    if is_loopback_name(&host) || host.parse::<IpAddr>().is_ok() {
         return Vec::new();
     }
     let ips: Vec<(IpAddr, u16)> = resolve(&host, port)
         .into_iter()
         .map(|ip| ip.to_canonical())
-        .filter(special_address)
+        .filter(|ip| special_address(ip) && !link_local(ip))
         .map(|ip| (ip, port))
         .collect();
     dedup(ips)
@@ -542,9 +591,43 @@ pub fn proxy_hosts(backend: &Backend) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn is_loopback_name(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost")
+}
+
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     let h = host.trim_matches(['[', ']']);
-    h.eq_ignore_ascii_case("localhost") || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    is_loopback_name(h) || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn link_local(ip: &IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+    }
+}
+
+pub fn check_configured_domain(d: &str) -> Result<(), String> {
+    check_domain(d)?;
+    let host = split_pattern_port(d);
+    let has_port = !d.ends_with(']')
+        && d.rsplit_once(':')
+            .is_some_and(|(_, p)| port_suffix(p).is_some());
+    let literal = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+    if literal.is_some_and(|ip| ip.is_unspecified()) {
+        return Err(format!(
+            "`{d}` is an unspecified address and cannot be allowed"
+        ));
+    }
+    let local = is_loopback_name(&host)
+        || literal.is_some_and(|ip| ip.is_loopback() || special_address(&ip));
+    if local && !has_port {
+        return Err(format!(
+            "`{d}` is a loopback, private or link-local host; give it a port (host:port)"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_private_v4(host: &str) -> bool {

@@ -1207,6 +1207,7 @@ impl Dispatcher {
                                     backend: Some(backend),
                                     ask: extras.ask.as_ref(),
                                     root: &self.work_dir,
+                                    worktree: true,
                                 },
                                 self.sandbox.config(),
                             )
