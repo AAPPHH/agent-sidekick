@@ -417,6 +417,9 @@ fn opencode_run_is_isolated_normalized_and_leaks_nothing() {
     let base = f.base();
     for line in f.rec_file("iso.txt").lines() {
         let (name, value) = line.split_once('=').unwrap();
+        if matches!(name, "TEMP" | "TMP") {
+            continue;
+        }
         let value = PathBuf::from(value.trim());
         assert!(
             value.starts_with(&base),

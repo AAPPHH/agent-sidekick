@@ -2429,6 +2429,15 @@ impl SidekickServer {
             prompt_chars = req.prompt.chars().count(),
             "sidekick_run started"
         );
+        let _cwd_turn = if status.available() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Attempt::Stopped(CANCELLED_QUEUED_MSG.into()),
+                turn = sandbox::cwd_turn(&req.cwd) => turn,
+            }
+        } else {
+            None
+        };
         let launched = match status.info() {
             Some(info) => {
                 let root = crate::paths::data_dir().map(|d| d.join("work"));

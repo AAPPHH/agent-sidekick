@@ -1274,6 +1274,30 @@ impl Drop for JobGuard {
     }
 }
 
+static CWD_LOCKS: Mutex<Vec<(PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>)>> =
+    Mutex::new(Vec::new());
+
+pub async fn cwd_turn(cwd: &Path) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if Os::current() != Os::Linux {
+        return None;
+    }
+    let key = resolve_path(cwd);
+    let lock = {
+        let mut locks = CWD_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match locks.iter().find(|(k, _)| *k == key) {
+            Some((_, l)) => l.clone(),
+            None => {
+                let l = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                locks.push((key, l.clone()));
+                l
+            }
+        }
+    };
+    Some(lock.lock_owned().await)
+}
+
 pub fn is_stale(unlaunched_age: Option<Duration>, age: Duration) -> bool {
     age > STALE_ANY || unlaunched_age.is_some_and(|a| a > STALE_UNLAUNCHED)
 }
