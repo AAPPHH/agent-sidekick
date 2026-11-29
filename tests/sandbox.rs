@@ -507,7 +507,21 @@ fn fetcher(dir: &Path) -> PathBuf {
     let js = dir.join("fetch.js");
     std::fs::write(
         &js,
-        r#"(async () => {
+        r#"const net = require('net');
+const raw = (target) => new Promise((resolve) => {
+  const url = new URL(target);
+  const proxy = (process.env.HTTP_PROXY || process.env.http_proxy || '').replace('http://', '');
+  const [host, port] = proxy.split(':');
+  const sock = net.connect({ host, port: Number(port) }, () => {
+    sock.write('GET ' + target + ' HTTP/1.1\r\nHost: ' + url.host + '\r\nConnection: close\r\n\r\n');
+  });
+  sock.setTimeout(5000, () => { console.log('RAW ' + target + ' timeout'); sock.destroy(); resolve(); });
+  sock.on('data', (d) => { console.log('RAW ' + target + ' reply ' + String(d).split('\r\n')[0]); sock.destroy(); resolve(); });
+  sock.on('error', (e) => { console.log('RAW ' + target + ' error ' + e.message); resolve(); });
+});
+(async () => {
+  console.log('PROXY-ENV ' + JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([k]) => /proxy/i.test(k)))));
+  for (const url of process.argv.slice(2)) await raw(url);
   for (const url of process.argv.slice(2)) {
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
