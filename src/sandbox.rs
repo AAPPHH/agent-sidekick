@@ -1277,7 +1277,7 @@ impl Drop for JobGuard {
     }
 }
 
-pub const START_ATTEMPTS: u32 = 4;
+pub const START_ATTEMPTS: u32 = 6;
 
 pub fn lost_start_race(exit_code: Option<i32>, output: &str, ran: Duration) -> bool {
     ran < Duration::from_secs(10)
@@ -1326,10 +1326,6 @@ pub fn is_stale(unlaunched_age: Option<Duration>, age: Duration) -> bool {
 }
 
 pub fn sweep_stale(work: &Path) -> usize {
-    let base = work.join("sandbox");
-    let Ok(entries) = std::fs::read_dir(&base) else {
-        return 0;
-    };
     let age_of = |p: &Path| {
         std::fs::metadata(p)
             .and_then(|m| m.modified())
@@ -1337,16 +1333,21 @@ pub fn sweep_stale(work: &Path) -> usize {
             .and_then(|t| t.elapsed().ok())
     };
     let mut removed = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let unlaunched = age_of(&path.join("spec.json"));
-        let Some(age) = age_of(&path) else {
+    for name in ["sandbox", "s"] {
+        let Ok(entries) = std::fs::read_dir(work.join(name)) else {
             continue;
         };
-        if is_stale(unlaunched, age) {
-            let _ = std::fs::remove_dir_all(&path);
-            let _ = std::fs::remove_file(&path);
-            removed += 1;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let unlaunched = age_of(&path.join("spec.json"));
+            let Some(age) = age_of(&path) else {
+                continue;
+            };
+            if is_stale(unlaunched, age) {
+                let _ = std::fs::remove_dir_all(&path);
+                let _ = std::fs::remove_file(&path);
+                removed += 1;
+            }
         }
     }
     removed
