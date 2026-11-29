@@ -610,7 +610,8 @@ async fn term_moved_between_non_ascii_files_is_a_removal() {
 
 fn proposal(body: &str) -> String {
     format!(
-        "cat <<'PATCHEOF'\nI propose this.\n<<<SIDEKICK-PATCH\n{body}SIDEKICK-PATCH>>>\nPATCHEOF\n"
+        "printf '%s\\n' 'I propose this.' '<<<SIDEKICK-PATCH'\nprintf '%s' '{}'\nprintf '%s\\n' 'SIDEKICK-PATCH>>>'\n",
+        body.replace('\'', "'\\''")
     )
 }
 
@@ -860,7 +861,7 @@ async fn proposal_with_a_violation_is_blocked_even_when_the_worker_text_claims_m
         "m-t2",
         true,
         0,
-        &format!("cat <<'JSONEOF'\n{json}\nJSONEOF\n"),
+        &format!("printf '%s\\n' '{}'\n", json.replace('\'', "'\\''")),
     );
     let r = run(&mut e, "m-t2", Dimension::WriteCode, "t3").await;
     assert_eq!(r.status, Status::Blocked, "{:?}", r.reason);
@@ -884,7 +885,7 @@ async fn proposal_that_hits_the_turn_limit_is_still_checked_before_it_counts_as_
         "m-t3",
         true,
         0,
-        &format!("cat <<'JSONEOF'\n{json}\nJSONEOF\n"),
+        &format!("printf '%s\\n' '{}'\n", json.replace('\'', "'\\''")),
     );
     let r = run(&mut e, "m-t3", Dimension::WriteCode, "t4").await;
     assert_eq!(r.status, Status::Blocked);

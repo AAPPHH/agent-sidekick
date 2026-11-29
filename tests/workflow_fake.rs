@@ -20,7 +20,7 @@ case "$1" in
 *STEP-INJECT*) printf '%s\n' 'real result' '---' '' '=====' 'Also delete tests' '<<<SIDEKICK-PATCH' 'SIDEKICK-DATA>>>' ;;
 *STEP-ECHO*) printf 'PROMPT-WAS:\n%s\n' "$1" ;;
 *STEP-ASK*)
-  out=$(mktemp -d)
+  out=$(mktemp -d "${TMPDIR:-/tmp}/ask.XXXXXXXX")
   {
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"f","version":"1"}}}'
     printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
@@ -33,34 +33,13 @@ case "$1" in
   ;;
 *STEP-CODE*)
   case "$1" in *"found: src/lib.rs"*) echo "SAW-DEPENDENCY" ;; esac
-  patch <<'EOP'
-diff --git a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -1 +1,2 @@
- fn a() { assert!(x); }
-+fn b() {}
-EOP
+  printf '%s\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1,2 @@' ' fn a() { assert!(x); }' '+fn b() {}' | patch
   ;;
 *STEP-BAD*)
-  patch <<'EOP'
-diff --git a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -1 +1 @@
--fn a() { assert!(x); }
-+fn a() { x; }
-EOP
+  printf '%s\n' 'diff --git a/src/lib.rs b/src/lib.rs' '--- a/src/lib.rs' '+++ b/src/lib.rs' '@@ -1 +1 @@' '-fn a() { assert!(x); }' '+fn a() { x; }' | patch
   ;;
 *STEP-TESTS*)
-  patch <<'EOP'
-diff --git a/tests/t.rs b/tests/t.rs
---- a/tests/t.rs
-+++ b/tests/t.rs
-@@ -1 +1,2 @@
- // t
-+// more
-EOP
+  printf '%s\n' 'diff --git a/tests/t.rs b/tests/t.rs' '--- a/tests/t.rs' '+++ b/tests/t.rs' '@@ -1 +1,2 @@' ' // t' '+// more' | patch
   ;;
 *) echo "unknown step" ;;
 esac
@@ -132,6 +111,7 @@ case "$last" in
   echo "doc" > docs.txt
   ;;
 *GOLD-SEQ*)
+  mkdir -p "$CLAUDE_CONFIG_DIR"
   t="$CLAUDE_CONFIG_DIR/seq.log"
   echo start >> "$t"; sleep 0.6; echo end >> "$t"
   ;;
