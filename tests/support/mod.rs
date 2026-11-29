@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -240,4 +240,40 @@ pub fn require_sandbox() -> bool {
         "AGENT_SIDEKICK_REQUIRE_SANDBOX=1 but no OS sandbox is available"
     );
     false
+}
+
+/// Writes an executable script `name` with `unix` (sh) or `windows` (cmd) as its body.
+pub fn script(dir: &Path, name: &str, unix: &str, windows: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = windows;
+        let path = dir.join(format!("{name}.sh"));
+        std::fs::write(&path, format!("#!/bin/sh\n{unix}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    #[cfg(windows)]
+    {
+        let _ = unix;
+        let path = dir.join(format!("{name}.cmd"));
+        let body = windows.replace('\n', "\r\n");
+        std::fs::write(&path, format!("@echo off\r\n{body}\r\n")).unwrap();
+        path
+    }
+}
+
+/// `[backends.<name>]` for a command backend running `program`. Unix: the prompt is the
+/// single argument `{prompt}`; Windows (.cmd): the prompt goes via stdin.
+pub fn command_backend(name: &str, program: &Path, default: bool, extra: &str) -> String {
+    let program = program.to_string_lossy();
+    let invocation = if cfg!(windows) && program.ends_with(".cmd") {
+        format!("command = ['{program}']\nprompt_via_stdin = true\n")
+    } else {
+        format!("command = ['{program}', '{{prompt}}']\n")
+    };
+    format!(
+        "[backends.{name}]\ntype = \"command\"\ndescription = \"{name} test backend\"\n\
+         default = {default}\ncost = \"free\"\n{invocation}{extra}\n"
+    )
 }
