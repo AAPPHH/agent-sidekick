@@ -1274,28 +1274,17 @@ impl Drop for JobGuard {
     }
 }
 
-static CWD_LOCKS: Mutex<Vec<(PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>)>> =
-    Mutex::new(Vec::new());
+pub const START_ATTEMPTS: u32 = 4;
 
-pub async fn cwd_turn(cwd: &Path) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-    if Os::current() != Os::Linux {
-        return None;
-    }
-    let key = resolve_path(cwd);
-    let lock = {
-        let mut locks = CWD_LOCKS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match locks.iter().find(|(k, _)| *k == key) {
-            Some((_, l)) => l.clone(),
-            None => {
-                let l = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-                locks.push((key, l.clone()));
-                l
-            }
-        }
-    };
-    Some(lock.lock_owned().await)
+pub fn lost_start_race(exit_code: Option<i32>, output: &str, ran: Duration) -> bool {
+    exit_code == Some(1)
+        && ran < Duration::from_secs(10)
+        && output.contains("bwrap: Can't get type of source")
+}
+
+pub fn start_backoff(attempt: u32) -> Duration {
+    let jitter = uuid::Uuid::new_v4().as_bytes()[0] as u64;
+    Duration::from_millis(150 * u64::from(attempt) + jitter)
 }
 
 pub fn is_stale(unlaunched_age: Option<Duration>, age: Duration) -> bool {

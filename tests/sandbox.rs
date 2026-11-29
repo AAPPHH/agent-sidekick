@@ -555,7 +555,7 @@ fn only_the_allow_listed_backend_host_is_reachable() {
     let home_dir = fx.dir.path().join("real-home");
     std::fs::create_dir_all(&home_dir).unwrap();
     let config = format!(
-        "[backends.oc]\nharness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = '{}/api/v1'\nmodels = [\"m1\"]\ndescription = \"fake opencode\"\ndefault = true\nharness_path = '{}'\n",
+        "[backends.oc]\nharness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = '{}/api/v1'\nmodels = [\"m1\"]\ndescription = \"fake opencode\"\ndefault = true\nharness_path = '{}'\n[backends.oc.env]\nSRT_DEBUG = \"1\"\n",
         allowed.base_url,
         wrapper.display()
     );
@@ -565,9 +565,22 @@ fn only_the_allow_listed_backend_host_is_reachable() {
     let seen = |api: &fake_api::FakeApi, needle: &str| {
         api.records().iter().any(|r| r.path.contains(needle))
     };
+    let log = text
+        .lines()
+        .find_map(|l| l.strip_prefix("log: "))
+        .and_then(|p| std::fs::read_to_string(p.trim()).ok())
+        .unwrap_or_default();
+    let log: String = log
+        .chars()
+        .rev()
+        .take(6000)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     assert!(
         seen(&allowed, "ping-allowed"),
-        "the backend host was not reachable through the sandbox proxy: {text}"
+        "the backend host was not reachable through the sandbox proxy: {text}\n{log}"
     );
     assert!(
         !seen(&blocked, "ping-blocked") && blocked.records().is_empty(),
