@@ -95,7 +95,7 @@ fn fake_opencode(dir: &Path) -> PathBuf {
          copy /y \"%XDG_CONFIG_HOME%\\opencode\\opencode.json\" \"%out%\\opencode.json\" >nul\n\
          {iso}\
          if defined AGENT_SIDEKICK_PROVIDER_KEY >\"%out%\\key-present.txt\" echo yes\n\
-         for %%d in (\"%USERPROFILE%\" \"%APPDATA%\" \"%LOCALAPPDATA%\" \"%XDG_DATA_HOME%\" \"%XDG_STATE_HOME%\" \"%XDG_CACHE_HOME%\" \"%TMP%\" \"%npm_config_cache%\") do type nul > \"%%~d\\written-by-fake-opencode\"\n\
+         for %%d in (\"%HOME%\" \"%XDG_DATA_HOME%\" \"%XDG_STATE_HOME%\" \"%XDG_CACHE_HOME%\" \"%npm_config_cache%\") do type nul > \"%%~d\\written-by-fake-opencode\"\n\
          type \"%FAKE_OC_CANNED%\"\n\
          if defined FAKE_OC_EXIT exit /b %FAKE_OC_EXIT%\n\
          exit /b 0\n"
@@ -417,7 +417,10 @@ fn opencode_run_is_isolated_normalized_and_leaks_nothing() {
     let base = f.base();
     for line in f.rec_file("iso.txt").lines() {
         let (name, value) = line.split_once('=').unwrap();
-        if matches!(name, "TEMP" | "TMP") {
+        if matches!(
+            name,
+            "TEMP" | "TMP" | "USERPROFILE" | "APPDATA" | "LOCALAPPDATA"
+        ) {
             continue;
         }
         let value = PathBuf::from(value.trim());

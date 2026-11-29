@@ -464,8 +464,14 @@ send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'ask_orchest
     script(
         dir,
         "asker",
-        &format!("exec '{node}' '{}'", js.display()),
-        &format!("\"{node}\" \"{}\"", js.display()),
+        &format!(
+            "exec '{node}' --preserve-symlinks-main --preserve-symlinks '{}'",
+            js.display()
+        ),
+        &format!(
+            "\"{node}\" --preserve-symlinks-main --preserve-symlinks \"{}\"",
+            js.display()
+        ),
     )
 }
 
@@ -533,13 +539,13 @@ fn only_the_allow_listed_backend_host_is_reachable() {
         &fx.scripts,
         "opencode",
         &format!(
-            "cat > /dev/null\nexec '{node}' '{}' '{}/ping-allowed' '{}/ping-blocked'",
+            "cat > /dev/null\nexec '{node}' --preserve-symlinks-main --preserve-symlinks '{}' '{}/ping-allowed' '{}/ping-blocked'",
             js.display(),
             allowed.base_url,
             blocked.base_url
         ),
         &format!(
-            "findstr \"^\" >nul\n\"{node}\" \"{}\" \"{}/ping-allowed\" \"{}/ping-blocked\"",
+            "findstr \"^\" >nul\n\"{node}\" --preserve-symlinks-main --preserve-symlinks \"{}\" \"{}/ping-allowed\" \"{}/ping-blocked\"",
             js.display(),
             allowed.base_url,
             blocked.base_url
