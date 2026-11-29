@@ -1191,33 +1191,42 @@ impl Dispatcher {
                 }
                 Ok(l)
             });
-        let launched = launched.and_then(|l| match sandbox_status.info() {
-            Some(info) => info
-                .wrap(
-                    l,
-                    &sandbox::JobSpec {
-                        cwd: &wt.path,
-                        writable: sandbox::job_writable(write_right, backend),
-                        backend: Some(backend),
-                        ask: extras.ask.as_ref(),
-                        root: &self.work_dir,
-                    },
-                    self.sandbox.config(),
-                )
-                .map(|(l, g)| (l, Some(g)))
-                .map_err(|e| anyhow!(e)),
-            None => Ok((l, None)),
-        });
         let outcome = match launched {
-            Ok((launch, _job)) => runner::run_launch_with(
-                launch,
-                run_req,
-                &self.logs_dir,
-                cancel,
-                extras.pause.clone(),
-            )
+            Ok(base) => sandbox::run_retrying(&|| cancel.is_cancelled(), || async {
+                let (launch, _job) = match sandbox_status.info() {
+                    Some(info) => {
+                        let (l, g) = info
+                            .wrap(
+                                base.clone(),
+                                &sandbox::JobSpec {
+                                    cwd: &wt.path,
+                                    writable: sandbox::job_writable(write_right, backend),
+                                    backend: Some(backend),
+                                    ask: extras.ask.as_ref(),
+                                    root: &self.work_dir,
+                                },
+                                self.sandbox.config(),
+                            )
+                            .map_err(sandbox::StartError::Wrap)?;
+                        (l, Some(g))
+                    }
+                    None => (base.clone(), None),
+                };
+                runner::run_launch_with(
+                    launch,
+                    run_req.clone(),
+                    &self.logs_dir,
+                    cancel.clone(),
+                    extras.pause.clone(),
+                )
+                .await
+                .map_err(sandbox::StartError::Run)
+            })
             .await
-            .map_err(anyhow::Error::from),
+            .map_err(|e| match e {
+                sandbox::StartError::Wrap(m) => anyhow!(m),
+                sandbox::StartError::Run(r) => anyhow::Error::from(r),
+            }),
             Err(e) => Err(e),
         };
         let outcome = match outcome {

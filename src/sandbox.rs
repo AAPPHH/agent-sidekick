@@ -1282,6 +1282,34 @@ pub fn lost_start_race(exit_code: Option<i32>, output: &str, ran: Duration) -> b
         && output.contains("bwrap: Can't get type of source")
 }
 
+pub enum StartError {
+    Wrap(String),
+    Run(crate::runner::RunError),
+}
+
+pub async fn run_retrying<F, Fut>(
+    cancelled: &(dyn Fn() -> bool + Sync),
+    mut attempt: F,
+) -> Result<crate::runner::RunOutcome, StartError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::runner::RunOutcome, StartError>>,
+{
+    let mut starts = 0;
+    loop {
+        let result = attempt().await;
+        starts += 1;
+        let raced = result
+            .as_ref()
+            .is_ok_and(|o| lost_start_race(o.exit_code, &o.output, o.duration));
+        if raced && starts < START_ATTEMPTS && !cancelled() {
+            tokio::time::sleep(start_backoff(starts)).await;
+            continue;
+        }
+        return result;
+    }
+}
+
 pub fn start_backoff(attempt: u32) -> Duration {
     let jitter = uuid::Uuid::new_v4().as_bytes()[0] as u64;
     Duration::from_millis(150 * u64::from(attempt) + jitter)

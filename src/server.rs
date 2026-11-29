@@ -2429,42 +2429,40 @@ impl SidekickServer {
             prompt_chars = req.prompt.chars().count(),
             "sidekick_run started"
         );
-        let mut starts = 0;
-        let result = loop {
-            let launched = match status.info() {
+        let root = crate::paths::data_dir().map(|d| d.join("work"));
+        let result = sandbox::run_retrying(&|| cancel.is_cancelled(), || async {
+            let (wrapped, _job) = match status.info() {
                 Some(info) => {
-                    let root = crate::paths::data_dir().map(|d| d.join("work"));
-                    let wrapped = root.map_err(|e| format!("{e:#}")).and_then(|root| {
-                        info.wrap(
-                            launch.clone(),
-                            &sandbox::JobSpec {
-                                cwd: &req.cwd,
-                                writable: !sandbox::read_only_backend(backend),
-                                backend: Some(backend),
-                                ask: None,
-                                root: &root,
-                            },
-                            sandbox.config(),
-                        )
-                    });
-                    match wrapped {
-                        Ok((l, g)) => (l, Some(g)),
-                        Err(e) => return Attempt::NotStarted(e),
-                    }
+                    let wrapped = root
+                        .as_ref()
+                        .map_err(|e| format!("{e:#}"))
+                        .and_then(|root| {
+                            info.wrap(
+                                launch.clone(),
+                                &sandbox::JobSpec {
+                                    cwd: &req.cwd,
+                                    writable: !sandbox::read_only_backend(backend),
+                                    backend: Some(backend),
+                                    ask: None,
+                                    root,
+                                },
+                                sandbox.config(),
+                            )
+                        })
+                        .map_err(sandbox::StartError::Wrap)?;
+                    (wrapped.0, Some(wrapped.1))
                 }
                 None => (launch.clone(), None),
             };
-            let (wrapped, _job) = launched;
-            let result = runner::run_launch(wrapped, req.clone(), &logs_dir, cancel.clone()).await;
-            starts += 1;
-            let raced = result
-                .as_ref()
-                .is_ok_and(|o| sandbox::lost_start_race(o.exit_code, &o.output, o.duration));
-            if raced && starts < sandbox::START_ATTEMPTS && !cancel.is_cancelled() {
-                tokio::time::sleep(sandbox::start_backoff(starts)).await;
-                continue;
-            }
-            break result;
+            runner::run_launch(wrapped, req.clone(), &logs_dir, cancel.clone())
+                .await
+                .map_err(sandbox::StartError::Run)
+        })
+        .await;
+        let result = match result {
+            Err(sandbox::StartError::Wrap(e)) => return Attempt::NotStarted(e),
+            Err(sandbox::StartError::Run(e)) => Err(e),
+            Ok(o) => Ok(o),
         };
         // Release this backend's slots before a fallback queues for its own.
         drop(global_permit);
