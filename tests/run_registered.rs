@@ -79,6 +79,9 @@ fn fixture(register: bool) -> (tempfile::TempDir, Server, std::path::PathBuf) {
 
 #[test]
 fn registered_backend_needs_dimension_and_runs_as_dispatch() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo) = fixture(true);
     let cwd = repo.to_string_lossy().to_string();
     let res = s.call_tool("sidekick_run", json!({"prompt": "hi", "cwd": cwd}));
@@ -102,6 +105,9 @@ fn registered_backend_needs_dimension_and_runs_as_dispatch() {
 
 #[test]
 fn unregistered_backend_keeps_plain_run() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo) = fixture(false);
     let res = s.call_tool(
         "sidekick_run",
@@ -113,6 +119,9 @@ fn unregistered_backend_keeps_plain_run() {
 
 #[test]
 fn registered_fallback_goes_through_dispatch_or_is_rejected() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo) = fixture(true);
     let cwd = repo.to_string_lossy().to_string();
     let res = s.call_tool(
@@ -142,6 +151,9 @@ fn registered_fallback_goes_through_dispatch_or_is_rejected() {
 
 #[test]
 fn unregistered_fallback_still_runs_plain() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo) = fixture(false);
     let res = s.call_tool(
         "sidekick_run",
@@ -173,6 +185,9 @@ fn unreadable_data_store_fails_closed() {
 
 #[test]
 fn missing_checkout_is_created_and_the_registry_applies() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (d, s, repo) = fixture(true);
     drop(s);
     std::fs::remove_dir_all(d.path().join("data/checkout")).unwrap();
@@ -241,6 +256,9 @@ fn unregistered_model_on_a_backend_with_registered_models_is_rejected() {
 
 #[test]
 fn concurrent_first_runs_open_the_store_once() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo) = fixture(false);
     let args = json!({"name": "sidekick_run", "arguments": {"prompt": "hi", "cwd": repo.to_string_lossy()}});
     let ids: Vec<_> = (0..4)

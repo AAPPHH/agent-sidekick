@@ -122,6 +122,9 @@ fn fixture() -> Fixture {
 
 #[test]
 fn fallback_after_nonzero_exit_reports_primary_run() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let (is_error, text) = run(
         &mut f.server,
@@ -155,6 +158,9 @@ fn fallback_after_nonzero_exit_reports_primary_run() {
 
 #[test]
 fn fallback_when_primary_program_is_missing() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let (is_error, text) = run(
         &mut f.server,
@@ -184,6 +190,9 @@ fn fallback_when_primary_program_is_missing() {
 
 #[test]
 fn no_fallback_after_timeout() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let started = Instant::now();
     let (is_error, text) = run(
@@ -201,6 +210,9 @@ fn no_fallback_after_timeout() {
 
 #[test]
 fn failing_primary_without_fallback_is_an_error() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let (is_error, text) = run(&mut f.server, &f.work, json!({"prompt": "hello"}));
     assert!(is_error, "{text}");
@@ -313,6 +325,9 @@ fn backend_line(server: &mut Server, name: &str) -> String {
 
 #[test]
 fn per_backend_max_concurrent_queues_runs() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let slow = script(
         dir.path(),
@@ -359,6 +374,9 @@ fn per_backend_max_concurrent_queues_runs() {
 
 #[test]
 fn prompt_with_shell_metacharacters_arrives_unchanged() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = fixture();
     let prompt = if cfg!(windows) {
         r#"a & b | c > out.txt "q" %PATH% ^x !y! {cwd} (z)"#
@@ -436,6 +454,9 @@ fn wait_backend_line(server: &mut Server, name: &str, needle: &str) {
 
 #[test]
 fn progress_while_fallback_is_queued_says_queued_and_stays_within_total() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut server = slow_fixture(&dir);
     let holder = hold_slow_slot(&mut server, dir.path());
@@ -504,6 +525,9 @@ fn progress_while_fallback_is_queued_says_queued_and_stays_within_total() {
 
 #[test]
 fn stopped_run_still_names_backend() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut server = slow_fixture(&dir);
     let holder = hold_slow_slot(&mut server, dir.path());
@@ -612,6 +636,9 @@ fn assert_model_arg(text: &str, model: &str) {
 
 #[test]
 fn model_is_passed_as_one_argument() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = model_fixture();
     // Default model.
     let (is_error, text) = run(&mut f.server, &f.work, json!({"prompt": "hello"}));
@@ -703,6 +730,9 @@ fn model_outside_allowlist_is_rejected_without_running() {
 
 #[test]
 fn fallback_uses_its_default_when_model_not_offered() {
+    if !support::require_sandbox() {
+        return;
+    }
     let mut f = model_fixture();
     // `bad` ignores the model (no {model}) and fails; `other` does not offer the model.
     let (is_error, text) = run(
@@ -765,6 +795,9 @@ fn names_of(report: &Value) -> Vec<String> {
 
 #[test]
 fn config_changes_apply_on_the_next_tool_call() {
+    if !support::require_sandbox() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let scripts = dir.path().join("scripts");
     let work = dir.path().join("work");

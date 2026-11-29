@@ -11,6 +11,8 @@
 #[path = "support/fake_api.rs"]
 mod fake_api;
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -324,6 +326,9 @@ fn assert_no_secrets_below(dir: &Path) {
 
 #[test]
 fn opencode_run_is_isolated_normalized_and_leaks_nothing() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     let mut server = f.start(&f.oc_backend(true, &answer_lines(ANSWER), 0), &[]);
     let before = files_below(&f.config_dir);
@@ -487,6 +492,9 @@ fn key_echoed_by_the_agent_is_redacted() {
 
 #[test]
 fn no_answer_counts_as_failure_and_falls_back_to_command() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     let (_good, invocation) = good_script(f.dir.path());
     let config = format!(
@@ -521,6 +529,9 @@ fn no_answer_counts_as_failure_and_falls_back_to_command() {
 
 #[test]
 fn rate_limit_falls_back_to_command() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     let (_good, invocation) = good_script(f.dir.path());
     let config = format!(
@@ -550,6 +561,9 @@ fn rate_limit_falls_back_to_command() {
 
 #[test]
 fn rate_limited_backend_cools_down() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     let (_good, invocation) = good_script(f.dir.path());
     let canned = ev(
@@ -677,6 +691,9 @@ fn usage_counts_all_steps_of_a_long_run() {
 
 #[test]
 fn claude_falls_back_to_opencode_and_the_oauth_token_stays_behind() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     let claude = failing_claude(f.dir.path());
     let config = format!(

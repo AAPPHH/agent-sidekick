@@ -1,0 +1,153 @@
+#![cfg(unix)]
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use support::{text_of, Server};
+
+const MISSING_SRT: &str = "/nonexistent/agent-sidekick-test/srt";
+const RUN_WITHIN: Duration = Duration::from_secs(60);
+
+fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn server(dir: &tempfile::TempDir, config: &str, extra: &[(&str, &str)]) -> Server {
+    std::fs::write(dir.path().join("config.toml"), config).unwrap();
+    let mut env = vec![("AGENT_SIDEKICK_SRT", MISSING_SRT)];
+    env.extend_from_slice(extra);
+    let mut server = Server::start(dir.path(), &env);
+    server.initialize();
+    server
+}
+
+fn run(server: &mut Server, cwd: &Path) -> (bool, String) {
+    let res = server.call_tool_within(
+        "sidekick_run",
+        json!({"prompt": "hi", "cwd": cwd.to_string_lossy()}),
+        RUN_WITHIN,
+    );
+    (res["isError"] == json!(true), text_of(&res))
+}
+
+#[test]
+fn command_backend_is_refused_without_a_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let prog = script(dir.path(), "cmd.sh", "echo RAN > ran.txt");
+    let config = format!(
+        "[backends.c]\ntype = \"command\"\ndescription = \"c\"\ndefault = true\ncommand = ['{}', '{{prompt}}']\n",
+        prog.display()
+    );
+    let mut s = server(&dir, &config, &[]);
+    let (is_error, text) = run(&mut s, &work);
+    assert!(is_error, "{text}");
+    assert!(text.contains("keine OS-Sandbox"), "{text}");
+    assert!(!work.join("ran.txt").exists());
+}
+
+#[test]
+fn claude_run_without_a_sandbox_loses_write_tools_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let args = dir.path().join("args.txt");
+    let claude = script(
+        dir.path(),
+        "claude",
+        &format!("printf '%s\\n' \"$@\" > {}\necho done", args.display()),
+    );
+    let mut s = server(
+        &dir,
+        "",
+        &[
+            ("AGENT_SIDEKICK_CLAUDE", claude.to_str().unwrap()),
+            (
+                "AGENT_SIDEKICK_TOKEN",
+                "sk-ant-oat01-TESTTOKEN-0123456789abcdef",
+            ),
+        ],
+    );
+    let (is_error, text) = run(&mut s, &work);
+    assert!(!is_error, "{text}");
+    assert!(text.starts_with("keine OS-Sandbox:"), "{text}");
+    assert!(text.contains("Lauf ohne Schreibrechte"), "{text}");
+    let seen = std::fs::read_to_string(&args).unwrap();
+    let lines: Vec<&str> = seen.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "--disallowedTools")
+        .unwrap();
+    for t in ["Edit", "Write", "Bash"] {
+        assert!(lines[at + 1..].contains(&t), "{t}: {seen}");
+    }
+}
+
+#[test]
+fn backends_report_names_the_missing_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = server(&dir, "", &[]);
+    let text = text_of(&s.call_tool("sidekick_backends", json!({})));
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["sandbox"]["available"], json!(false));
+    let detail = v["sandbox"]["detail"].as_str().unwrap();
+    assert!(detail.contains("does not exist"), "{detail}");
+}
+
+#[test]
+fn sandbox_check_exits_one_without_a_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_agent-sidekick"))
+        .arg("sandbox-check")
+        .env("AGENT_SIDEKICK_SRT", MISSING_SRT)
+        .env("AGENT_SIDEKICK_CONFIG_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("does not exist"));
+}
+
+#[test]
+fn launcher_runs_a_spec_and_deletes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("spec.json");
+    let job = dir.path().join("job");
+    std::fs::create_dir_all(job.join("tmp")).unwrap();
+    let body = json!({
+        "program": "/bin/sh",
+        "args": ["-c", "cat; echo \"T=$TMPDIR P=$NODE_USE_ENV_PROXY\"; exit 7"],
+        "env": [],
+        "cwd": dir.path(),
+        "stdin": "from-stdin\n",
+        "proxy_hosts": [],
+        "dir": job,
+    });
+    std::fs::write(&spec, body.to_string()).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_agent-sidekick"))
+        .arg("sandbox-launch")
+        .arg(&spec)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("from-stdin"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("T={}", job.join("tmp").display())),
+        "{stdout}"
+    );
+    assert!(stdout.contains("P=1"), "{stdout}");
+    assert!(!spec.exists());
+    let probe = std::process::Command::new(env!("CARGO_BIN_EXE_agent-sidekick"))
+        .args(["sandbox-launch", "--probe"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&probe.stdout).contains("agent-sidekick-sandbox-ok"));
+}

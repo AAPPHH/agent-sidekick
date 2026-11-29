@@ -120,6 +120,9 @@ fn field<'a>(text: &'a str, key: &str) -> &'a str {
 
 #[test]
 fn question_blocks_the_worker_and_the_answer_resumes_it() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo, _cfg) = fixture();
     let cwd = repo.to_string_lossy().to_string();
     let args = json!({"prompt": "ASKME please", "cwd": cwd, "dimension": "search", "timeout_s": 3});
@@ -174,6 +177,9 @@ fn question_blocks_the_worker_and_the_answer_resumes_it() {
 
 #[test]
 fn unanswered_question_tells_the_worker_to_deliver_what_it_has() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo, _cfg) = fixture_with(&[("AGENT_SIDEKICK_ASK_TIMEOUT_S", "1")]);
     let cwd = repo.to_string_lossy().to_string();
     let first = s.call_tool_within(
@@ -218,6 +224,9 @@ fn ask(s: &mut Server, repo: &Path, extra: serde_json::Value) -> serde_json::Val
 
 #[test]
 fn a_second_dispatch_with_a_running_job_id_is_rejected_and_the_first_job_still_works() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo, _cfg) = fixture();
     let first = text_of(&ask(&mut s, &repo, json!({"job_id": "dup"})));
     assert_eq!(field(&first, "status"), "question", "{first}");
@@ -252,6 +261,9 @@ fn job_ids_are_validated_before_any_socket_is_created() {
 
 #[test]
 fn an_answer_for_another_question_is_not_delivered_and_names_the_open_one() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo, _cfg) = fixture();
     let first = text_of(&ask(&mut s, &repo, json!({"job_id": "stale"})));
     let qid: u64 = field(&first, "question_id").parse().unwrap();
@@ -277,6 +289,9 @@ fn an_answer_for_another_question_is_not_delivered_and_names_the_open_one() {
 
 #[test]
 fn an_answer_without_a_question_id_is_rejected_and_the_question_stays_open() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo, _cfg) = fixture();
     let first = text_of(&ask(&mut s, &repo, json!({"job_id": "noid"})));
     let qid: u64 = field(&first, "question_id").parse().unwrap();
@@ -296,6 +311,9 @@ fn an_answer_without_a_question_id_is_rejected_and_the_question_stays_open() {
 
 #[test]
 fn the_ask_token_is_not_in_the_environment_the_worker_sees() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo, _cfg) = fixture();
     let first = text_of(&ask(
         &mut s,
@@ -310,6 +328,9 @@ fn the_ask_token_is_not_in_the_environment_the_worker_sees() {
 
 #[test]
 fn a_finished_job_nobody_collects_is_dropped_from_the_broker() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo, _cfg) = fixture_with(&[
         ("AGENT_SIDEKICK_ASK_TIMEOUT_S", "1"),
         ("AGENT_SIDEKICK_RESULT_GRACE_S", "1"),
@@ -328,6 +349,9 @@ fn a_finished_job_nobody_collects_is_dropped_from_the_broker() {
 
 #[test]
 fn dispatch_progress_reports_running_once_the_job_has_a_slot() {
+    if !support::require_sandbox() {
+        return;
+    }
     let (_d, mut s, repo, _cfg) = fixture_with(&[("AGENT_SIDEKICK_PROGRESS_INTERVAL_S", "1")]);
     let args = json!({"prompt": "SLEEPME", "cwd": repo.to_string_lossy(), "dimension": "search", "timeout_s": 30});
     let id = s.send_request(
