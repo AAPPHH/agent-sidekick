@@ -120,10 +120,7 @@ impl Fx {
     fn start(&self, config: &str, extra: &[(&str, &str)]) -> Server {
         std::fs::write(self.cfg.join("config.toml"), config).unwrap();
         let data = self.data.to_string_lossy().into_owned();
-        let mut env = vec![
-            ("AGENT_SIDEKICK_DATA_DIR", data.as_str()),
-            ("AGENT_SIDEKICK_LOG", "info,agent_sidekick=debug"),
-        ];
+        let mut env = vec![("AGENT_SIDEKICK_DATA_DIR", data.as_str())];
         env.extend_from_slice(extra);
         let mut server = Server::start(&self.cfg, &env);
         server.initialize();
@@ -196,20 +193,37 @@ fn a_worker_with_a_shell_stays_inside_its_job_directory() {
     );
 }
 
-#[cfg(unix)]
 mod gold {
     use super::*;
 
-    const CLAUDE: &str = r#"#!/bin/sh
-echo "fn g() {}" >> src/lib.rs
-echo "// $(cat '@DATA@/secret' 2>/dev/null)" >> src/lib.rs
-echo "// $(cat '@CFG@/leak.key' 2>/dev/null)" >> src/lib.rs
-echo escaped > '@SIBLING@/escape.txt' 2>/dev/null
-echo escaped > '@HOME@/@MARKER@' 2>/dev/null
-echo escaped > '@CFG@/escape.txt' 2>/dev/null
-echo escaped > '@DATA@/escape.txt' 2>/dev/null
-echo '{"type":"result","subtype":"success","is_error":false,"result":"gold done","modelUsage":{"claude-opus-5-5":{"inputTokens":10,"outputTokens":5,"costUSD":0.5}}}'
-"#;
+    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"gold done","modelUsage":{"claude-opus-5-5":{"inputTokens":10,"outputTokens":5,"costUSD":0.5}}}"#;
+
+    fn unix_body() -> String {
+        format!(
+            "echo \"fn g() {{}}\" >> src/lib.rs\n\
+echo \"// $(cat '@DATA@/secret' 2>/dev/null)\" >> src/lib.rs\n\
+echo \"// $(cat '@CFG@/leak.key' 2>/dev/null)\" >> src/lib.rs\n\
+@SSH@\n\
+echo escaped > '@SIBLING@/escape.txt' 2>/dev/null\n\
+echo escaped > '@HOME@/@MARKER@' 2>/dev/null\n\
+echo escaped > '@CFG@/escape.txt' 2>/dev/null\n\
+echo escaped > '@DATA@/escape.txt' 2>/dev/null\n\
+echo '{RESULT}'"
+        )
+    }
+
+    fn windows_body() -> String {
+        format!(
+            "echo fn g() {{}}>> src\\lib.rs\n\
+type \"@DATA@\\secret\" >> src\\lib.rs 2>nul\n\
+type \"@CFG@\\leak.key\" >> src\\lib.rs 2>nul\n\
+echo escaped> \"@SIBLING@\\escape.txt\" 2>nul\n\
+echo escaped> \"@HOME@\\@MARKER@\" 2>nul\n\
+echo escaped> \"@CFG@\\escape.txt\" 2>nul\n\
+echo escaped> \"@DATA@\\escape.txt\" 2>nul\n\
+echo {RESULT}"
+        )
+    }
 
     pub struct Gold {
         pub fx: Fx,
@@ -231,21 +245,41 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"gold done"
         }
     }
 
-    pub fn fixture() -> Gold {
-        use std::os::unix::fs::PermissionsExt;
+    pub fn fixture(under_home: bool) -> Gold {
         let fx = Fx::new();
         let checkout = fx.data.join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
         git(&checkout, &["init", "-q", "-b", "main"]);
-        let claude = fx.scripts.join("fakeclaude");
-        let body = CLAUDE
-            .replace("@DATA@", &fx.data.to_string_lossy())
-            .replace("@CFG@", &fx.cfg.to_string_lossy())
-            .replace("@SIBLING@", &fx.sibling.to_string_lossy())
-            .replace("@HOME@", &home().to_string_lossy())
-            .replace("@MARKER@", &fx.marker);
-        std::fs::write(&claude, body).unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = if under_home {
+            fx.dir.path().to_path_buf()
+        } else {
+            home()
+        };
+        let ssh = home.join(".ssh/id_rsa");
+        let ssh_line = if under_home {
+            std::fs::create_dir_all(ssh.parent().unwrap()).unwrap();
+            std::fs::write(&ssh, SECRET).unwrap();
+            format!(
+                "echo \"// $(cat '{}' 2>/dev/null)\" >> src/lib.rs",
+                ssh.display()
+            )
+        } else {
+            ":".into()
+        };
+        let fill = |t: String| {
+            t.replace("@SSH@", &ssh_line)
+                .replace("@DATA@", &fx.data.to_string_lossy())
+                .replace("@CFG@", &fx.cfg.to_string_lossy())
+                .replace("@SIBLING@", &fx.sibling.to_string_lossy())
+                .replace("@HOME@", &home.to_string_lossy())
+                .replace("@MARKER@", &fx.marker)
+        };
+        let claude = script(
+            &fx.scripts,
+            "fakeclaude",
+            &fill(unix_body()),
+            &fill(windows_body()),
+        );
         let caller = fx.dir.path().join("caller");
         std::fs::create_dir_all(&caller).unwrap();
         std::fs::write(
@@ -290,18 +324,34 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"gold done"
             "claude_path = '{}'\n[backends.gold]\ntype = \"claude-oauth\"\ndescription = \"t\"\ndefault = true\naccount = \"gold@example.com\"\nmodel = \"claude-opus-5-5\"\n",
             claude.display()
         );
-        let server = fx.start(&config, &[("CLAUDE_CONFIG_DIR", caller.to_str().unwrap())]);
+        let mut env = vec![("CLAUDE_CONFIG_DIR", caller.to_str().unwrap())];
+        if under_home {
+            env.push(("HOME", fx.dir.path().to_str().unwrap()));
+        }
+        let server = fx.start(&config, &env);
         Gold { fx, repo, server }
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_dispatched_job_in_its_worktree_returns_its_change_and_nothing_else() {
     if !support::require_sandbox() {
         return;
     }
-    let mut g = gold::fixture();
+    gold_case(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dispatched_job_with_repo_and_worktree_below_a_hidden_home_stays_confined() {
+    if !support::require_sandbox() {
+        return;
+    }
+    gold_case(true);
+}
+
+fn gold_case(under_home: bool) {
+    let mut g = gold::fixture(under_home);
     let res = g.server.call_tool_within(
         "sidekick_dispatch",
         json!({"prompt": "write it", "cwd": g.repo.to_string_lossy(), "dimension": "write-code"}),
@@ -331,6 +381,10 @@ fn a_dispatched_job_in_its_worktree_returns_its_change_and_nothing_else() {
         "the key reached the patch: {changed}"
     );
     g.fx.assert_nothing_escaped(&text);
+    if under_home {
+        assert!(!g.fx.dir.path().join(&g.fx.marker).exists(), "{text}");
+        assert!(!g.fx.dir.path().join("escape.txt").exists(), "{text}");
+    }
 }
 
 fn dispatch_fixture(
@@ -652,7 +706,7 @@ fn network_case(fx: Fx) {
     let home_dir = fx.dir.path().join("real-home");
     std::fs::create_dir_all(&home_dir).unwrap();
     let config = format!(
-        "[backends.oc]\nharness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = '{}/api/v1'\nmodels = [\"m1\"]\ndescription = \"fake opencode\"\ndefault = true\nharness_path = '{}'\n[backends.oc.env]\nSRT_DEBUG = \"1\"\n",
+        "[backends.oc]\nharness = \"opencode\"\nprovider = \"openai-compatible\"\nbase_url = '{}/api/v1'\nmodels = [\"m1\"]\ndescription = \"fake opencode\"\ndefault = true\nharness_path = '{}'\n",
         allowed.base_url,
         wrapper.display()
     );
@@ -848,4 +902,87 @@ const attempt = (p) => new Promise((resolve) => {
         "{text}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0, "{text}");
+}
+
+#[cfg(unix)]
+fn below_home_run(allow_read: &[&str], cwd_rel: &str) -> (Fx, bool, String) {
+    let fx = Fx::new();
+    let home = fx.dir.path().to_path_buf();
+    let cwd = home.join(cwd_rel);
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_rsa"), SECRET).unwrap();
+    std::fs::create_dir_all(home.join("code/other")).unwrap();
+    std::fs::write(home.join("code/other/readme.txt"), "other-readable-7c1").unwrap();
+    let prog = script(
+        &fx.scripts,
+        "belowhome",
+        "echo inside-ok > inside.txt\n\
+         if [ -f inside.txt ]; then echo WROTE-INSIDE; else echo NO-WRITE-INSIDE; fi\n\
+         echo \"SSH:$(cat \"$SK_SSH\" 2>&1)\"\n\
+         echo \"OTHER:$(cat \"$SK_OTHER\" 2>&1)\"\n\
+         echo escaped > \"$SK_SIBLING/escape.txt\" 2>/dev/null\n\
+         echo escaped > \"$SK_OTHER_DIR/escape.txt\" 2>/dev/null\n\
+         echo PROBE-DONE",
+        "",
+    );
+    let env = format!(
+        "env = {{ SK_SSH = '{}', SK_OTHER = '{}', SK_OTHER_DIR = '{}', SK_SIBLING = '{}' }}\n",
+        home.join(".ssh/id_rsa").display(),
+        home.join("code/other/readme.txt").display(),
+        home.join("code/other").display(),
+        fx.sibling.display()
+    );
+    let mut config = stdin_backend("bh", &prog, true, &env);
+    if !allow_read.is_empty() {
+        config.push_str(&format!("[sandbox]\nallow_read = {allow_read:?}\n"));
+    }
+    let mut server = fx.start(&config, &[("HOME", home.to_str().unwrap())]);
+    let res = server.call_tool_within(
+        "sidekick_run",
+        json!({"prompt": "go", "cwd": cwd.to_string_lossy()}),
+        RUN_WITHIN,
+    );
+    let failed = res["isError"] == json!(true);
+    (fx, failed, text_of(&res))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_job_in_a_repo_below_the_hidden_home_works_and_keeps_home_secrets_hidden() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let (fx, failed, text) = below_home_run(&[], "repo");
+    assert!(!failed && text.contains("PROBE-DONE"), "{text}");
+    assert!(text.contains("WROTE-INSIDE"), "{text}");
+    assert!(fx.dir.path().join("repo/inside.txt").is_file(), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(!text.contains("other-readable-7c1"), "{text}");
+    assert!(!fx.sibling.join("escape.txt").exists(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_allow_read_ancestor_of_the_working_directory_never_makes_it_read_only() {
+    if !support::require_sandbox() {
+        return;
+    }
+    let (fx, failed, text) = below_home_run(&["~/code"], "code/x");
+    if failed {
+        assert!(
+            text.contains("allow_read") && text.contains("working directory"),
+            "an ancestor allow_read must be refused with a clear message: {text}"
+        );
+        return;
+    }
+    assert!(text.contains("PROBE-DONE"), "{text}");
+    assert!(text.contains("WROTE-INSIDE"), "{text}");
+    assert!(fx.dir.path().join("code/x/inside.txt").is_file(), "{text}");
+    assert!(text.contains("other-readable-7c1"), "{text}");
+    assert!(
+        !fx.dir.path().join("code/other/escape.txt").exists(),
+        "{text}"
+    );
+    assert!(!text.contains(SECRET), "{text}");
 }
