@@ -648,8 +648,8 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
     let settings: Value =
         serde_json::from_slice(&std::fs::read(&wrapped.args[2]).unwrap()).unwrap();
     let write = settings["filesystem"]["allowWrite"].as_array().unwrap();
-    assert!(!write.contains(&json!(cwd.to_string_lossy())));
-    assert!(write.contains(&json!("/tmp/sk-codex-home")));
+    assert!(!write.contains(&json!(resolve_path(&cwd))));
+    assert!(write.contains(&json!(resolve_path(Path::new("/tmp/sk-codex-home")))));
     let spec_path = line
         .rsplit_once(" '")
         .map(|(_, s)| s.trim_end_matches('\'').to_owned())
@@ -676,7 +676,7 @@ fn wrap_builds_the_srt_launch_and_cleans_up() {
     assert!(settings["filesystem"]["allowWrite"]
         .as_array()
         .unwrap()
-        .contains(&json!(cwd.to_string_lossy())));
+        .contains(&json!(resolve_path(&cwd))));
 }
 
 #[test]
