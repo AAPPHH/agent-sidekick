@@ -670,7 +670,7 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 fn create_exclusive_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        create_private_dir(parent)?;
+        std::fs::create_dir_all(parent)?;
     }
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
@@ -705,6 +705,7 @@ fn srt_tmp_dir(root: &Path) -> std::io::Result<PathBuf> {
         let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
         let own = root.join("s").join(suffix);
         let candidate = if own.as_os_str().len() + 36 <= 100 {
+            create_private_dir(&root.join("s"))?;
             own
         } else {
             PathBuf::from("/tmp").join(format!("sk-{suffix}"))
