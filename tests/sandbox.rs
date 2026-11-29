@@ -516,38 +516,46 @@ fn fetcher(dir: &Path) -> PathBuf {
     let js = dir.join("fetch.js");
     std::fs::write(
         &js,
-        r#"const net = require('net');
+        r#"const fs = require('fs');
+const net = require('net');
+const log = (m) => fs.writeSync(1, m + '\n');
+process.on('exit', (c) => log('EXIT ' + c));
+process.on('uncaughtException', (e) => log('UNCAUGHT ' + e.stack));
+process.on('unhandledRejection', (e) => log('UNHANDLED ' + e));
 const raw = (target) => new Promise((resolve) => {
   try {
     const url = new URL(target);
     const p = new URL(process.env.HTTP_PROXY || process.env.http_proxy);
+    log('RAW ' + target + ' via ' + p.hostname + ':' + p.port);
     const auth = p.username
       ? 'Proxy-Authorization: Basic ' + Buffer.from(decodeURIComponent(p.username) + ':' + decodeURIComponent(p.password)).toString('base64') + '\r\n'
       : '';
     const sock = net.connect({ host: p.hostname, port: Number(p.port) }, () => {
+      log('RAW connected');
       sock.write('GET ' + target + ' HTTP/1.1\r\nHost: ' + url.host + '\r\n' + auth + 'Connection: close\r\n\r\n');
     });
-    sock.setTimeout(5000, () => { console.log('RAW ' + target + ' timeout'); sock.destroy(); resolve(); });
-    sock.on('data', (d) => { console.log('RAW ' + target + ' reply ' + String(d).split('\r\n')[0]); sock.destroy(); resolve(); });
-    sock.on('error', (e) => { console.log('RAW ' + target + ' error ' + e.message); resolve(); });
+    sock.setTimeout(5000, () => { log('RAW timeout'); sock.destroy(); resolve(); });
+    sock.on('data', (d) => { log('RAW reply ' + String(d).split('\r\n')[0]); sock.destroy(); resolve(); });
+    sock.on('error', (e) => { log('RAW error ' + e.message); resolve(); });
+    sock.on('close', () => { log('RAW closed'); resolve(); });
   } catch (e) {
-    console.log('RAW ' + target + ' setup ' + e.message);
+    log('RAW setup ' + e.message);
     resolve();
   }
 });
 (async () => {
-  try { console.log('RAW tmp ' + require('fs').readdirSync('/tmp').filter((n) => /sock|claude|srt/.test(n)).join(' ')); } catch (e) { console.log('RAW tmp ' + e.message); }
-  console.log('PROXY-ENV ' + JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([k]) => /proxy/i.test(k)))));
+  try { log('LISTEN ' + fs.readFileSync('/proc/net/tcp', 'utf8').split('\n').filter((l) => / 0A /.test(l)).map((l) => l.trim().split(/\s+/)[1]).join(' ')); } catch (e) { log('LISTEN ' + e.message); }
+  log('PROXY-ENV ' + JSON.stringify(Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(http_proxy|no_proxy|node_use)/i.test(k)))));
   for (const url of process.argv.slice(2)) await raw(url);
   for (const url of process.argv.slice(2)) {
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
-      console.log('FETCH ' + url + ' status ' + r.status);
+      log('FETCH ' + url + ' status ' + r.status);
     } catch (e) {
-      console.log('FETCH ' + url + ' error ' + e.message + ' ' + (e.cause && e.cause.code));
+      log('FETCH ' + url + ' error ' + e.message + ' ' + (e.cause && e.cause.code));
     }
   }
-  console.log('FETCH-DONE');
+  log('FETCH-DONE');
   process.exit(0);
 })();
 "#,
@@ -603,18 +611,12 @@ fn only_the_allow_listed_backend_host_is_reachable() {
         .unwrap_or_default();
     let mut picked: Vec<&str> = log
         .lines()
-        .filter(|l| l.starts_with("RAW ") || l.starts_with("FETCH") || l.starts_with("PROXY-ENV"))
+        .filter(|l| !l.starts_with("[SandboxDebug]") && !l.starts_with('#'))
         .collect();
     picked.extend(
         log.lines()
-            .filter(|l| {
-                let l = l.to_ascii_lowercase();
-                l.contains("bridge")
-                    || l.contains("socat")
-                    || l.contains("denied")
-                    || l.contains("mux")
-            })
-            .take(30),
+            .filter(|l| l.contains("bridge") || l.contains("socat") || l.contains("mux"))
+            .take(10),
     );
     let log = picked.join("\n");
     assert!(
