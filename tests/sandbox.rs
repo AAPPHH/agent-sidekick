@@ -601,14 +601,22 @@ fn only_the_allow_listed_backend_host_is_reachable() {
         .find_map(|l| l.strip_prefix("log: "))
         .and_then(|p| std::fs::read_to_string(p.trim()).ok())
         .unwrap_or_default();
-    let log: String = log
-        .chars()
-        .rev()
-        .take(6000)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
+    let mut picked: Vec<&str> = log
+        .lines()
+        .filter(|l| l.starts_with("RAW ") || l.starts_with("FETCH") || l.starts_with("PROXY-ENV"))
         .collect();
+    picked.extend(
+        log.lines()
+            .filter(|l| {
+                let l = l.to_ascii_lowercase();
+                l.contains("bridge")
+                    || l.contains("socat")
+                    || l.contains("denied")
+                    || l.contains("mux")
+            })
+            .take(30),
+    );
+    let log = picked.join("\n");
     assert!(
         seen(&allowed, "ping-allowed"),
         "the backend host was not reachable through the sandbox proxy: {text}\n{log}"
