@@ -1277,9 +1277,12 @@ impl Drop for JobGuard {
 pub const START_ATTEMPTS: u32 = 4;
 
 pub fn lost_start_race(exit_code: Option<i32>, output: &str, ran: Duration) -> bool {
-    exit_code == Some(1)
-        && ran < Duration::from_secs(10)
-        && output.contains("bwrap: Can't get type of source")
+    ran < Duration::from_secs(10)
+        && match exit_code {
+            Some(1) => output.contains("bwrap: Can't get type of source"),
+            Some(16) => cfg!(windows) && output.trim().is_empty(),
+            _ => false,
+        }
 }
 
 pub enum StartError {
