@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use crate::data::{block_lesson, DataDir, ModelRow, ProtectedKind, ProtectedRow, 
 use crate::harness::claude::{model_matches, parse_report};
 use crate::harness::HarnessKind;
 use crate::runner::{self, Launch, Pause, RunRequest};
+use crate::sandbox::{self, Sandbox};
 use crate::trust::{Dimension, Event, ModelKey, Outcome, Scope, Sperre, Standing};
 
 pub const GLOBAL_LIMITS: Limits = Limits {
@@ -500,6 +501,7 @@ pub struct Dispatcher {
     pub machine_id: String,
     pub user_id: String,
     pub launcher: Launcher,
+    pub sandbox: Sandbox,
 }
 
 pub fn real_launcher(claude_path: Option<PathBuf>, pass_env: Vec<String>) -> Launcher {
@@ -534,6 +536,9 @@ pub fn name_taken(repo: &Path, work_dir: &Path, id: &str) -> Option<String> {
         .arg("-C")
         .arg(repo)
         .args(["show-ref", "--verify", "--quiet", &branch])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if exists {
@@ -1112,8 +1117,14 @@ impl Dispatcher {
         });
         let events = self.data.events(Some(&self.local_root))?;
         let standing = Standing::compute(&key, sperre, &events, now_ms());
-        let write_right =
-            req.dimension.is_write() && standing.write_right(req.dimension, &req.scope);
+        let sandbox_status = self.sandbox.status_async().await;
+        let gate = sandbox::dispatch_gate(
+            &sandbox_status,
+            backend.harness_kind(),
+            req.dimension.is_write() && standing.write_right(req.dimension, &req.scope),
+        )
+        .map_err(|e| anyhow!(e))?;
+        let write_right = gate.write_right;
         let protected = self.data.protected()?;
         let limited = with_registry_limits(backend, &row);
         let prepared = if write_right {
@@ -1184,15 +1195,42 @@ impl Dispatcher {
                 Ok(l)
             });
         let outcome = match launched {
-            Ok(launch) => runner::run_launch_with(
-                launch,
-                run_req,
-                &self.logs_dir,
-                cancel,
-                extras.pause.clone(),
-            )
+            Ok(base) => sandbox::run_retrying(&|| cancel.is_cancelled(), || async {
+                let (launch, _job) = match sandbox_status.info() {
+                    Some(info) => {
+                        let (l, g) = info
+                            .wrap(
+                                base.clone(),
+                                &sandbox::JobSpec {
+                                    cwd: &wt.path,
+                                    writable: sandbox::job_writable(write_right, backend),
+                                    backend: Some(backend),
+                                    ask: extras.ask.as_ref(),
+                                    root: &self.work_dir,
+                                    worktree: true,
+                                },
+                                self.sandbox.config(),
+                            )
+                            .map_err(sandbox::StartError::Wrap)?;
+                        (l, Some(g))
+                    }
+                    None => (base.clone(), None),
+                };
+                runner::run_launch_with(
+                    launch,
+                    run_req.clone(),
+                    &self.logs_dir,
+                    cancel.clone(),
+                    extras.pause.clone(),
+                )
+                .await
+                .map_err(sandbox::StartError::Run)
+            })
             .await
-            .map_err(anyhow::Error::from),
+            .map_err(|e| match e {
+                sandbox::StartError::Wrap(m) => anyhow!(m),
+                sandbox::StartError::Run(r) => anyhow::Error::from(r),
+            }),
             Err(e) => Err(e),
         };
         let outcome = match outcome {
@@ -1218,7 +1256,7 @@ impl Dispatcher {
             applied: false,
             diff_discarded: false,
             violations: Vec::new(),
-            warnings: Vec::new(),
+            warnings: gate.warning.into_iter().collect(),
             block_reason: None,
             reason: None,
             proposal_mode: proposal,

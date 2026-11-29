@@ -18,7 +18,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +41,8 @@ pub const MAX_PAUSED: Duration = Duration::from_secs(60 * 60);
 pub const ENV_ASK_JOB: &str = "AGENT_SIDEKICK_ASK_JOB";
 pub const ENV_ASK_SOCKET: &str = "AGENT_SIDEKICK_ASK_SOCKET";
 pub const ENV_ASK_EXE: &str = "AGENT_SIDEKICK_ASK_EXE";
+const MAX_LINE: u64 = 64 * 1024;
+const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 const TOOL_TIMEOUT_MARGIN: Duration = Duration::from_secs(5 * 60);
 const BRIDGE_PROGRESS: Duration = Duration::from_secs(20);
 
@@ -81,6 +83,18 @@ impl AskWire {
         ]
         .map(String::from)
         .to_vec()
+    }
+
+    pub fn job_dir(&self) -> Option<PathBuf> {
+        if cfg!(unix) {
+            Path::new(&self.endpoint).parent().map(Path::to_path_buf)
+        } else {
+            self.endpoint.split_once('|').map(|e| PathBuf::from(e.1))
+        }
+    }
+
+    pub fn unix_socket(&self) -> Option<PathBuf> {
+        cfg!(unix).then(|| PathBuf::from(&self.endpoint))
     }
 
     fn tool_timeout_ms(&self) -> u64 {
@@ -207,7 +221,12 @@ mod transport {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mut job_dir = dir.join(&id[..16]);
         if job_dir.join("s").as_os_str().len() > SOCKET_PATH_MAX {
-            job_dir = std::env::temp_dir().join(format!("sk-{}", &id[..16]));
+            let tmp = if cfg!(target_os = "linux") {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            job_dir = tmp.join(format!("sk-{}", &id[..16]));
         }
         let path = job_dir.join("s");
         if path.as_os_str().len() > SOCKET_PATH_MAX {
@@ -254,44 +273,151 @@ mod transport {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 mod transport {
     use super::*;
-    pub type Stream = tokio::net::TcpStream;
-    pub struct Listener(tokio::net::TcpListener, PathBuf);
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_PIPE_BUSY};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
-    pub fn bind(dir: &Path) -> Result<(Listener, String, String)> {
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        std_listener.set_nonblocking(true)?;
-        let port = std_listener.local_addr()?.port();
-        let job_dir = dir.join(&uuid::Uuid::new_v4().simple().to_string()[..16]);
-        std::fs::create_dir_all(&job_dir)?;
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        write_token(&job_dir, &token)?;
-        Ok((
-            Listener(
-                tokio::net::TcpListener::from_std(std_listener)?,
-                job_dir.clone(),
-            ),
-            format!("127.0.0.1:{port}|{}", job_dir.display()),
-            token,
-        ))
+    pub type Stream = NamedPipeServer;
+
+    const CLIENT_MASK: &str = "0x100083";
+    const CLIENT_ACCESS: u32 = 0x0010_0083;
+    const BUSY_RETRIES: u32 = 100;
+
+    struct Descriptor(*mut c_void);
+
+    unsafe impl Send for Descriptor {}
+    unsafe impl Sync for Descriptor {}
+
+    fn pipe_sddl() -> String {
+        format!("D:(A;;GA;;;OW)(A;;{CLIENT_MASK};;;WD)")
+    }
+
+    impl Descriptor {
+        fn from_sddl(sddl: &str) -> Result<Self> {
+            let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut raw,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || raw.is_null() {
+                bail!(
+                    "building the ask pipe security descriptor failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            Ok(Self(raw))
+        }
+    }
+
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    pub struct Listener {
+        name: String,
+        dir: PathBuf,
+        descriptor: Descriptor,
+        next: tokio::sync::Mutex<NamedPipeServer>,
     }
 
     impl Listener {
+        fn instance(&self, first: bool) -> std::io::Result<NamedPipeServer> {
+            Self::create(&self.name, &self.descriptor, first)
+        }
+
+        fn create(
+            name: &str,
+            descriptor: &Descriptor,
+            first: bool,
+        ) -> std::io::Result<NamedPipeServer> {
+            let mut attrs = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.0,
+                bInheritHandle: 0,
+            };
+            let mut options = ServerOptions::new();
+            options
+                .first_pipe_instance(first)
+                .reject_remote_clients(true);
+            unsafe {
+                options.create_with_security_attributes_raw(
+                    name,
+                    (&mut attrs as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
+                )
+            }
+        }
+
         pub async fn accept(&self) -> std::io::Result<Stream> {
-            self.0.accept().await.map(|(s, _)| s)
+            let mut next = self.next.lock().await;
+            next.connect().await?;
+            let fresh = self.instance(false)?;
+            Ok(std::mem::replace(&mut *next, fresh))
         }
     }
 
     impl Drop for Listener {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.1);
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
-    pub async fn connect(endpoint: &str) -> std::io::Result<Stream> {
-        tokio::net::TcpStream::connect(endpoint.split_once('|').map_or(endpoint, |e| e.0)).await
+    pub fn bind(dir: &Path) -> Result<(Listener, String, String)> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let name = format!(r"\\.\pipe\agent-sidekick-ask-{}", &id[..16]);
+        let job_dir = dir.join(&uuid::Uuid::new_v4().simple().to_string()[..16]);
+        std::fs::create_dir_all(&job_dir)?;
+        let descriptor = Descriptor::from_sddl(&pipe_sddl())?;
+        let first = Listener::create(&name, &descriptor, true)?;
+        let listener = Listener {
+            name: name.clone(),
+            dir: job_dir.clone(),
+            descriptor,
+            next: tokio::sync::Mutex::new(first),
+        };
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        write_token(&job_dir, &token)?;
+        Ok((listener, format!("{name}|{}", job_dir.display()), token))
+    }
+
+    fn open_client(name: &str) -> std::io::Result<NamedPipeClient> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::IntoRawHandle;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(CLIENT_ACCESS)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(name)?;
+        unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+    }
+
+    pub async fn connect(endpoint: &str) -> std::io::Result<NamedPipeClient> {
+        let name = endpoint.split_once('|').map_or(endpoint, |e| e.0);
+        let mut tries = 0;
+        loop {
+            match open_client(name) {
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && tries < BUSY_RETRIES =>
+                {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     pub fn take_token(endpoint: &str) -> Result<String> {
@@ -653,27 +779,49 @@ impl Drop for AskServer {
 #[derive(Deserialize)]
 struct Request {
     #[serde(default)]
-    token: String,
+    proof: String,
     question: String,
+}
+
+fn proof_of(token: &str, nonce: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("{token}\n{nonce}").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 async fn handle(stream: transport::Stream, job: Arc<AskJob>, token: String) {
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    if write
+        .write_all(format!("{}\n", json!({"nonce": nonce})).as_bytes())
+        .await
+        .is_err()
+    {
+        return;
+    }
     let mut line = String::new();
-    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+    let first = tokio::time::timeout(
+        PROOF_TIMEOUT,
+        (&mut reader).take(MAX_LINE).read_line(&mut line),
+    )
+    .await;
+    if !matches!(first, Ok(Ok(n)) if n > 0) || !line.ends_with('\n') {
         return;
     }
     let Ok(req) = serde_json::from_str::<Request>(&line) else {
         return;
     };
-    if req.token != token {
+    if req.proof != proof_of(&token, &nonce) {
         return;
     }
     let mut eof = String::new();
+    let mut watch = (&mut reader).take(MAX_LINE);
     let answer = tokio::select! {
         a = job.ask(req.question) => a,
-        _ = reader.read_line(&mut eof) => return,
+        _ = watch.read_line(&mut eof) => return,
     };
     let _ = write
         .write_all(format!("{}\n", json!({"answer": answer})).as_bytes())
@@ -727,13 +875,24 @@ impl Bridge {
             .await
             .context("the orchestrator is not reachable")?;
         let (read, mut write) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read);
+        let mut challenge = String::new();
+        reader.read_line(&mut challenge).await?;
+        let nonce = serde_json::from_str::<Value>(&challenge)
+            .ok()
+            .and_then(|v| v["nonce"].as_str().map(str::to_owned))
+            .context("the orchestrator sent no challenge")?;
         write
             .write_all(
-                format!("{}\n", json!({"token": self.token, "question": question})).as_bytes(),
+                format!(
+                    "{}\n",
+                    json!({"proof": proof_of(&self.token, &nonce), "question": question})
+                )
+                .as_bytes(),
             )
             .await?;
         let mut line = String::new();
-        BufReader::new(read).read_line(&mut line).await?;
+        reader.read_line(&mut line).await?;
         if line.is_empty() {
             bail!("the orchestrator connection closed without an answer");
         }
@@ -829,6 +988,7 @@ mod tests {
             stdin: None,
             secrets: crate::redact::Secrets::none(),
             header: Vec::new(),
+            cwd: None,
         }
     }
 
@@ -1139,6 +1299,17 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn read_nonce(stream: &mut transport::Stream) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_token_is_never_in_the_endpoint_but_in_a_one_shot_0600_file_next_to_the_private_socket(
     ) {
@@ -1159,9 +1330,16 @@ mod tests {
             0o600
         );
         let mut bad = transport::connect(&server.endpoint).await.unwrap();
-        bad.write_all(format!("{}\n", json!({"token": "nope", "question": "x"})).as_bytes())
-            .await
-            .unwrap();
+        let bad_nonce = read_nonce(&mut bad).await;
+        bad.write_all(
+            format!(
+                "{}\n",
+                json!({"proof": proof_of("nope", &bad_nonce), "question": "x"})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(200), session.next())
                 .await
@@ -1170,13 +1348,27 @@ mod tests {
         let token = transport::take_token(&server.endpoint).unwrap();
         assert!(!token_file.exists() && transport::take_token(&server.endpoint).is_err());
         let mut good = transport::connect(&server.endpoint).await.unwrap();
-        good.write_all(format!("{}\n", json!({"token": token, "question": "y"})).as_bytes())
+        let nonce = read_nonce(&mut good).await;
+        let proof = proof_of(&token, &nonce);
+        good.write_all(format!("{}\n", json!({"proof": proof, "question": "y"})).as_bytes())
             .await
             .unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), session.next()).await,
             Ok(Some(JobEvent::Question { .. }))
         ));
+        let mut replay = transport::connect(&server.endpoint).await.unwrap();
+        read_nonce(&mut replay).await;
+        replay
+            .write_all(format!("{}\n", json!({"proof": proof, "question": "z"})).as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), session.next())
+                .await
+                .is_err(),
+            "a captured proof must not work on another connection"
+        );
         drop(server);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!sock_dir.exists());

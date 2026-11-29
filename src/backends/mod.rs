@@ -341,6 +341,7 @@ pub struct RawBackend {
     pub env: Option<BTreeMap<String, String>>,
     /// Inherited variables to keep for this backend although they would be removed.
     pub pass_env: Option<Vec<String>>,
+    pub sandbox_domains: Option<Vec<String>>,
     /// claude-*: `CLAUDE_CONFIG_DIR` for the agent (`~` is expanded).
     pub config_dir: Option<PathBuf>,
     /// claude-endpoint: e.g. `http://localhost:11434`; opencode: the provider's base URL
@@ -403,6 +404,7 @@ pub struct Backend {
     pub models: Option<Vec<String>>,
     pub env: BTreeMap<String, String>,
     pub pass_env: Vec<String>,
+    pub sandbox_domains: Vec<String>,
     /// True for the implicit `claude` backend created when `[backends]` is absent.
     pub implicit: bool,
     pub kind: BackendKind,
@@ -742,6 +744,7 @@ mod account_tests {
             model: None,
             models: None,
             env: BTreeMap::new(),
+            sandbox_domains: Vec::new(),
             pass_env: Vec::new(),
             implicit: false,
             kind: BackendKind::ClaudeOauth {

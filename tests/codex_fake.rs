@@ -11,6 +11,8 @@
 #[path = "support/fake_api.rs"]
 mod fake_api;
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,7 +64,7 @@ fn fake_codex(dir: &Path) -> PathBuf {
          >\"%out%\\cwd.txt\" cd\n\
          >\"%out%\\iso.txt\" echo CODEX_HOME=%CODEX_HOME%\n\
          >>\"%out%\\iso.txt\" echo CODEX_SQLITE_HOME=%CODEX_SQLITE_HOME%\n\
-         if not exist \"%CODEX_HOME%\" exit /b 9\n\
+         if not exist \"%CODEX_HOME%\\config.toml\" (echo CODEX_HOME missing [%CODEX_HOME%] 1>&2 & exit /b 9)\n\
          copy /y \"%CODEX_HOME%\\config.toml\" \"%out%\\config.toml\" >nul\n\
          type nul > \"%CODEX_HOME%\\written-by-fake-codex\"\n\
          if defined CODEX_API_KEY >\"%out%\\codex-key.txt\" echo yes\n\
@@ -149,7 +151,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("cfg");
         let work = dir.path().join("work");
-        let rec = dir.path().join("rec");
+        let rec = config_dir.join("codex").join("cx").join("rec");
         let real_home = dir.path().join("real-home");
         let bin = dir.path().join("bin");
         for d in [&config_dir, &work, &real_home, &bin] {
@@ -171,7 +173,11 @@ impl Fixture {
     /// `[backends.cx]` running the fake with `canned` output and exit code; `auth` lines
     /// (`auth = ...`, `base_url = ...`).
     fn cx_backend(&self, default: bool, auth: &str, canned: &str, exit: u8) -> String {
-        let canned_path = self.dir.path().join(format!("canned-{exit}.jsonl"));
+        let canned_path = self
+            .dir
+            .path()
+            .join("bin")
+            .join(format!("canned-{exit}.jsonl"));
         std::fs::write(&canned_path, canned).unwrap();
         format!(
             "[backends.cx]\nharness = \"codex\"\n{auth}\ndescription = \"fake codex\"\naccount = \"codex-user@example.com\"\n\
@@ -294,6 +300,9 @@ fn argv(f: &Fixture) -> Vec<String> {
 
 #[test]
 fn chatgpt_run_is_isolated_normalized_and_leaks_nothing() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     f.login();
     let mut server = f.start(
@@ -335,7 +344,7 @@ fn chatgpt_run_is_isolated_normalized_and_leaks_nothing() {
         "--color",
         "never",
         "--sandbox",
-        "workspace-write",
+        "danger-full-access",
         "--cd",
     ]
     .iter()
@@ -343,9 +352,6 @@ fn chatgpt_run_is_isolated_normalized_and_leaks_nothing() {
     .collect();
     want.push(f.work.to_string_lossy().into_owned());
     want.extend(["-m".to_owned(), "gpt-6.1-sol".to_owned()]);
-    if cfg!(windows) {
-        want.extend(["-c".to_owned(), "windows.sandbox=mxc".to_owned()]);
-    }
     want.push("-".to_owned());
     assert_eq!(argv(&f), want);
     assert_eq!(f.rec_file("stdin.txt").trim_end(), "Explain this and that");
@@ -471,11 +477,14 @@ fn api_key_run_with_a_responses_provider() {
 
 #[test]
 fn not_logged_in_fails_before_start_and_falls_back() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     let config = format!(
         "{}\n{}",
         f.cx_backend(true, "auth = \"chatgpt\"", &answer_lines(ANSWER), 0),
-        good_backend(f.dir.path())
+        good_backend(&f.dir.path().join("bin"))
     );
     let mut server = f.start(&config, &[]);
     let (is_error, text) = f.run(&mut server, json!({"prompt": "hi"}));
@@ -492,12 +501,15 @@ fn not_logged_in_fails_before_start_and_falls_back() {
 
 #[test]
 fn turn_failed_is_reported_and_falls_back() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     f.login();
     let config = format!(
         "{}\n{}",
         f.cx_backend(true, "auth = \"chatgpt\"", &failed_lines(), 1),
-        good_backend(f.dir.path())
+        good_backend(&f.dir.path().join("bin"))
     );
     let mut server = f.start(&config, &[]);
     let (is_error, text) = f.run(&mut server, json!({"prompt": "hi"}));
@@ -557,19 +569,22 @@ fn long_runs_are_normalized_from_the_log() {
 
 #[test]
 fn claude_falls_back_to_codex_and_the_oauth_token_stays_behind() {
+    if !support::require_sandbox() {
+        return;
+    }
     let f = Fixture::new();
     f.login();
     #[cfg(unix)]
     let claude = {
         use std::os::unix::fs::PermissionsExt;
-        let path = f.dir.path().join("claude");
+        let path = f.dir.path().join("bin").join("claude");
         std::fs::write(&path, "#!/bin/sh\necho CLAUDE-FAILED\nexit 3\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     };
     #[cfg(windows)]
     let claude = {
-        let path = f.dir.path().join("claude.cmd");
+        let path = f.dir.path().join("bin").join("claude.cmd");
         std::fs::write(&path, "@echo off\r\necho CLAUDE-FAILED\r\nexit /b 3\r\n").unwrap();
         path
     };

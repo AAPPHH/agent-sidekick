@@ -39,6 +39,18 @@ pub enum Command {
     Data(commands::data::DataArgs),
     #[command(hide = true)]
     AskBridge(AskBridgeArgs),
+    #[command(hide = true)]
+    SandboxLaunch(SandboxLaunchArgs),
+    #[command(hide = true)]
+    SandboxCheck,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SandboxLaunchArgs {
+    #[arg(long)]
+    pub probe: bool,
+    pub spec: Option<std::path::PathBuf>,
+    pub write_probe: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -80,9 +92,19 @@ pub fn main() -> ExitCode {
             let _guard = logging::init(logging::Mode::Cli);
             commands::data::run(args)
         }
-        Command::AskBridge(args) => {
+        Command::AskBridge(args) => run_async(crate::ask::run_bridge(&args.job, &args.socket)),
+        Command::SandboxLaunch(args) => match (args.probe, args.spec) {
+            (true, canary) => {
+                crate::sandbox::probe_launcher(canary.as_deref(), args.write_probe.as_deref())
+            }
+            (false, Some(spec)) => crate::sandbox::run_launcher(&spec),
+            (false, None) => Err(anyhow::anyhow!("sandbox-launch needs a spec file")),
+        },
+        Command::SandboxCheck => {
             let _guard = logging::init(logging::Mode::Cli);
-            run_async(crate::ask::run_bridge(&args.job, &args.socket))
+            crate::sandbox::check_command(
+                &crate::config::Config::load().unwrap_or_default().sandbox,
+            )
         }
         Command::Update => {
             let _guard = logging::init(logging::Mode::Cli);

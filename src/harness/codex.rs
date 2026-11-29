@@ -159,6 +159,35 @@ pub fn find_codex(
     })
 }
 
+pub fn outer_sandbox(launch: &mut Launch) {
+    let mut read_only = false;
+    if let Some(i) = launch.args.iter().position(|a| a == "--sandbox") {
+        if let Some(v) = launch.args.get_mut(i + 1) {
+            read_only = *v == "read-only";
+            *v = "danger-full-access".into();
+        }
+    }
+    let override_at = launch
+        .args
+        .windows(2)
+        .position(|w| w[0] == "-c" && w[1].to_string_lossy().starts_with("windows.sandbox="));
+    if let Some(i) = override_at {
+        launch.args.drain(i..i + 2);
+    }
+    for line in launch
+        .header
+        .iter_mut()
+        .filter(|l| l.starts_with("sandbox:"))
+    {
+        *line = if read_only {
+            "sandbox: danger-full-access (the OS sandbox enforces read-only)"
+        } else {
+            "sandbox: danger-full-access (the OS sandbox confines writes to the job directory)"
+        }
+        .to_owned();
+    }
+}
+
 /// [`find_codex`] on the real environment; on Unix the file must be executable.
 pub fn locate_real(harness_path: Option<&Path>) -> Result<PathBuf, String> {
     let path = find_codex(harness_path, &|k| std::env::var_os(k), &|p| p.is_file())?;
@@ -585,6 +614,7 @@ impl Harness for CodexHarness {
             stdin: Some(req.prompt.clone()),
             secrets,
             header,
+            cwd: None,
         })
     }
 

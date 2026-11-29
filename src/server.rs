@@ -31,6 +31,7 @@ use crate::dispatch::{self, DispatchRequest, DispatchResult, Dispatcher, Identit
 use crate::locate::{self, LocateError, Located};
 use crate::redact::{redact_all, Secrets};
 use crate::runner::{self, RunError, RunOutcome, RunRequest, TAIL_CHARS};
+use crate::sandbox::{self, Sandbox};
 use crate::sync::{DataStore, ExperienceInput};
 use crate::token::{self, SecretId, Token, TokenError, TokenSource};
 use crate::trust::{Dimension, Outcome, Scope, Visibility};
@@ -671,7 +672,14 @@ struct BackendInfo {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
+struct SandboxReport {
+    available: bool,
+    detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 struct BackendsReport {
+    sandbox: SandboxReport,
     config_error: Option<String>,
     backends: Vec<BackendInfo>,
 }
@@ -1350,6 +1358,7 @@ impl SidekickServer {
         });
 
         let mut secrets = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
         let (text, is_error) = if let Some((secs, fb)) = direct {
             with_phase(&phase, |p| *p = RunPhase::fallback(&fb.name));
             let (fb_req, model_note) = fallback_request(fb, &req);
@@ -1360,7 +1369,16 @@ impl SidekickServer {
             let mut lines = vec![reason.clone()];
             lines.extend(model_note);
             match self
-                .attempt(&snap, fb, &fb_req, &cancel, &ctx.ct, &phase, &mut secrets)
+                .attempt(
+                    &snap,
+                    fb,
+                    &fb_req,
+                    &cancel,
+                    &ctx.ct,
+                    &phase,
+                    &mut secrets,
+                    &mut notes,
+                )
                 .await
             {
                 Attempt::Ran(o) => (
@@ -1382,7 +1400,16 @@ impl SidekickServer {
             }
         } else {
             let first = self
-                .attempt(&snap, primary, &req, &cancel, &ctx.ct, &phase, &mut secrets)
+                .attempt(
+                    &snap,
+                    primary,
+                    &req,
+                    &cancel,
+                    &ctx.ct,
+                    &phase,
+                    &mut secrets,
+                    &mut notes,
+                )
                 .await;
             match (first, fallback) {
                 (first, Some(fb))
@@ -1429,7 +1456,16 @@ impl SidekickServer {
                     with_phase(&phase, |p| *p = RunPhase::fallback(&fb.name));
                     let (fb_req, model_note) = fallback_request(fb, &req);
                     let second = self
-                        .attempt(&snap, fb, &fb_req, &cancel, &ctx.ct, &phase, &mut secrets)
+                        .attempt(
+                            &snap,
+                            fb,
+                            &fb_req,
+                            &cancel,
+                            &ctx.ct,
+                            &phase,
+                            &mut secrets,
+                            &mut notes,
+                        )
                         .await;
                     match (second, &first) {
                         (Attempt::Ran(o), _) => (
@@ -1489,6 +1525,7 @@ impl SidekickServer {
             ),
             _ => text,
         };
+        let text = notes.iter().rev().fold(text, |t, n| format!("{n}\n{t}"));
         Ok(text_result(redact_with(&secrets, &text), is_error))
     }
 
@@ -2016,6 +2053,7 @@ impl SidekickServer {
                 snap.config.claude_path.clone(),
                 snap.config.pass_env.clone(),
             ),
+            sandbox: Sandbox::new(snap.config.sandbox.clone()),
         };
         let pause = Arc::new(runner::Pause::default());
         let ask_job = AskJob::new(
@@ -2293,9 +2331,29 @@ impl SidekickServer {
         request_ct: &CancellationToken,
         phase: &std::sync::Mutex<RunPhase>,
         secrets: &mut Vec<Secrets>,
+        notes: &mut Vec<String>,
     ) -> Attempt {
         let st = &self.state;
         let ty = backend.backend_type();
+        let sandbox = Sandbox::new(snap.config.sandbox.clone());
+        let status = sandbox.status_async().await;
+        let withheld;
+        let limited_req;
+        let (backend, req) = match sandbox::run_gate(&status, backend.harness_kind()) {
+            Err(e) => return Attempt::NotStarted(e),
+            Ok(None) => (backend, req),
+            Ok(Some(note)) => {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                withheld = dispatch::withhold_writes(backend);
+                limited_req = RunRequest {
+                    allowed_tools: Some(dispatch::READ_TOOLS.map(String::from).to_vec()),
+                    ..req.clone()
+                };
+                (&withheld, &limited_req)
+            }
+        };
         let b = backend.clone();
         let claude_path = snap.config.claude_path.clone();
         let prepared = blocking(move || -> Result<(Credential, PathBuf), String> {
@@ -2371,7 +2429,42 @@ impl SidekickServer {
             prompt_chars = req.prompt.chars().count(),
             "sidekick_run started"
         );
-        let result = runner::run_launch(launch, req.clone(), &logs_dir, cancel.clone()).await;
+        let root = crate::paths::data_dir().map(|d| d.join("work"));
+        let result = sandbox::run_retrying(&|| cancel.is_cancelled(), || async {
+            let (wrapped, _job) = match status.info() {
+                Some(info) => {
+                    let wrapped = root
+                        .as_ref()
+                        .map_err(|e| format!("{e:#}"))
+                        .and_then(|root| {
+                            info.wrap(
+                                launch.clone(),
+                                &sandbox::JobSpec {
+                                    cwd: &req.cwd,
+                                    writable: !sandbox::read_only_backend(backend),
+                                    backend: Some(backend),
+                                    ask: None,
+                                    root,
+                                    worktree: false,
+                                },
+                                sandbox.config(),
+                            )
+                        })
+                        .map_err(sandbox::StartError::Wrap)?;
+                    (wrapped.0, Some(wrapped.1))
+                }
+                None => (launch.clone(), None),
+            };
+            runner::run_launch(wrapped, req.clone(), &logs_dir, cancel.clone())
+                .await
+                .map_err(sandbox::StartError::Run)
+        })
+        .await;
+        let result = match result {
+            Err(sandbox::StartError::Wrap(e)) => return Attempt::NotStarted(e),
+            Err(sandbox::StartError::Run(e)) => Err(e),
+            Ok(o) => Ok(o),
+        };
         // Release this backend's slots before a fallback queues for its own.
         drop(global_permit);
         drop(backend_permit);
@@ -2437,10 +2530,18 @@ impl SidekickServer {
     /// concurrently and are bounded by [`BACKENDS_CHECK_BUDGET`] in total.
     async fn backends_report(&self, snap: &Snapshot) -> BackendsReport {
         let st = &self.state;
+        let status = Sandbox::new(snap.config.sandbox.clone())
+            .status_async()
+            .await;
+        let sandbox = SandboxReport {
+            available: status.available(),
+            detail: redact_all(&status.detail()),
+        };
         let backends = match &snap.backends {
             Ok(b) => b,
             Err(e) => {
                 return BackendsReport {
+                    sandbox,
                     config_error: Some(e.clone()),
                     backends: Vec::new(),
                 }
@@ -2498,6 +2599,7 @@ impl SidekickServer {
             });
         }
         BackendsReport {
+            sandbox,
             config_error: snap.config_error.clone(),
             backends: list,
         }
@@ -2700,6 +2802,15 @@ pub async fn serve() -> anyhow::Result<()> {
     );
     let pull_snap = snap.clone();
     drop(snap);
+    if let Ok(data) = crate::paths::data_dir() {
+        let work = data.join("work");
+        tokio::task::spawn_blocking(move || {
+            let n = sandbox::sweep_stale(&work);
+            if n > 0 {
+                tracing::info!("removed {n} stale sandbox job entries");
+            }
+        });
+    }
     tokio::spawn(async move {
         let wanted = pull_snap.config.data_name.is_some()
             || crate::paths::data_dir().is_ok_and(|d| DataStore::checkout_exists(&d));
@@ -3338,6 +3449,7 @@ mod tests {
             models: None,
             env: Default::default(),
             pass_env: Vec::new(),
+            sandbox_domains: Vec::new(),
             implicit: false,
             kind,
             foreign_secret_env: Vec::new(),
