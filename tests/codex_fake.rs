@@ -173,7 +173,11 @@ impl Fixture {
     /// `[backends.cx]` running the fake with `canned` output and exit code; `auth` lines
     /// (`auth = ...`, `base_url = ...`).
     fn cx_backend(&self, default: bool, auth: &str, canned: &str, exit: u8) -> String {
-        let canned_path = self.dir.path().join(format!("canned-{exit}.jsonl"));
+        let canned_path = self
+            .dir
+            .path()
+            .join("bin")
+            .join(format!("canned-{exit}.jsonl"));
         std::fs::write(&canned_path, canned).unwrap();
         format!(
             "[backends.cx]\nharness = \"codex\"\n{auth}\ndescription = \"fake codex\"\naccount = \"codex-user@example.com\"\n\
