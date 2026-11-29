@@ -436,7 +436,7 @@ fn config_validation() {
     };
     assert!(bad_path.validate().unwrap_err().contains("allow_read"));
     let cfg = crate::config::Config::parse(
-        "[sandbox]\ndomains = [\"a.example\"]\nsrt = \"/x/srt\"\n",
+        "[sandbox]\ndomains = [\"a.example\"]\n",
         Path::new("c.toml"),
     )
     .unwrap();
